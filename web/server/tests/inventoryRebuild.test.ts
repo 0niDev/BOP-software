@@ -123,8 +123,15 @@ describe("InventoryRebuildService", () => {
     expect(await rawOnBooks()).toBe(300);
   });
 
-  it("values finished goods as manufacturing output less sales", async () => {
+  it("subtracts finished goods consumed by packing, and counts bought ones", async () => {
     const fgItemId = await makeItem("FG-1", "FINISHED_GOOD");
+    // 12 were bought as well as produced.
+    await purchases.createPurchaseInvoice({
+      supplierId,
+      invoiceDate: "2026-11-05",
+      paymentType: "CASH",
+      items: [{ itemId: fgItemId, quantity: 12, unitCost: 100, batchNumber: "FG-BUY" }],
+    });
     const bomId = await insertRow(ctx.db, "bill_of_materials", {
       company_id: 1,
       finished_item_id: fgItemId,
@@ -208,19 +215,12 @@ describe("InventoryRebuildService", () => {
     const plan = await rebuilds.plan({ from: "2026-11-01", to: "2026-11-30" });
     const line = plan.lines.find((candidate) => candidate.itemId === fgItemId);
     expect(line?.produced).toBe(100);
+    expect(line?.purchased).toBe(12);
     expect(line?.sold).toBe(30);
     expect(line?.packingConsumed).toBe(40);
-    // Output − sales, with neither the packing consumption nor any purchase.
-    expect(line?.target).toBe(70);
+    // Bought 12 + output 100 − packed away 40 − sold 30 = 42 on hand.
+    expect(line?.target).toBe(42);
     expect(line?.flags).toContain("packed-from");
-
-    // Opting into the netting: output − sales − what packing drew out of it.
-    const netted = await rebuilds.plan({
-      from: "2026-11-01",
-      to: "2026-11-30",
-      fgNetConsumption: true,
-    });
-    expect(netted.lines.find((candidate) => candidate.itemId === fgItemId)?.target).toBe(30);
   });
 
   it("ignores October", async () => {

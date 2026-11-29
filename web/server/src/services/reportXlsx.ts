@@ -106,6 +106,18 @@ function quantity(value: number, style: Style = {}): CellObject {
   return { value, type: Number, format: QUANTITY_FORMAT, ...style };
 }
 
+/** Mass units in grams. Anything else is not a mass and keeps its own unit. */
+const MASS_TO_GRAMS: Record<string, number> = { G: 1, GRAM: 1, KG: 1000 };
+
+/** "250 g" / "2.5 kg" for mass; "5 UNIT" for a counted or free-typed unit. */
+function measure(quantity: number, unit: string): string {
+  const factor = MASS_TO_GRAMS[unit];
+  if (!factor) return `${quantity} ${unit}`;
+  const grams = quantity * factor;
+  const inKg = grams >= 1000;
+  return `${Number((inKg ? grams / 1000 : grams).toFixed(3))} ${inKg ? "kg" : "g"}`;
+}
+
 /** Money cell that stays blank when the amount is zero, like the report table. */
 function moneyOrBlank(value: number, style: Style = {}): CellObject | null {
   return value === 0 ? null : money(value, style);
@@ -459,6 +471,18 @@ const MANUFACTURING_COLUMNS: Columns = [
   { width: 8 }, // Material unit
   { width: 13 }, // Unit cost
   { width: 14 }, // Amount
+];
+
+/** Every BOM with its components: one row per component, in g/kg where mass. */
+const BOM_COLUMNS: Columns = [
+  { width: 12 }, // Stage
+  { width: 30 }, // BOM
+  { width: 32 }, // Component
+  { width: 14 }, // Quantity
+  { width: 10 }, // Wastage %
+  { width: 32 }, // Output item
+  { width: 14 }, // Output qty
+  { width: 10 }, // Active
 ];
 
 export class ReportXlsx {
@@ -1163,6 +1187,91 @@ export class ReportXlsx {
           data,
           sheet: "Production & Packing",
           columns: MANUFACTURING_COLUMNS,
+          stickyRowsCount: 6,
+          orientation: "landscape",
+        },
+      ]),
+    };
+  }
+
+  /**
+   * Every BOM and its components, one row per component so the sheet sorts by
+   * BOM, component or stage. Mass quantities read as g/kg; other units keep
+   * their stock unit. Inactive BOMs are included (with an Active column).
+   */
+  async boms(): Promise<XlsxFile> {
+    const [boms, items] = await Promise.all([
+      this.manufacturing.listBoms(false),
+      this.items.list({ activeOnly: false }),
+    ]);
+    const itemById = new Map(items.map((item) => [item.id, item]));
+    const itemName = (id: number) => itemById.get(id)?.item_name ?? `#${id}`;
+    const itemUnit = (id: number) => itemById.get(id)?.unit ?? "";
+    const stage = (phase: string | null) => (phase === "PACKING" ? "Packing" : "Formulation");
+
+    const ordered = [...boms].sort(
+      (a, b) =>
+        stage(a.phase).localeCompare(stage(b.phase)) || a.bom_name.localeCompare(b.bom_name),
+    );
+
+    const rows: Cell[][] = [];
+    let componentCount = 0;
+    for (const bom of ordered) {
+      const { components } = await this.manufacturing.getBom(bom.id);
+      const header: Cell[] = [
+        text(stage(bom.phase)),
+        text(bom.bom_name),
+        null,
+        null,
+        null,
+        text(itemName(bom.finished_item_id)),
+        text(measure(bom.output_quantity, itemUnit(bom.finished_item_id))),
+        text(bom.is_active === 1 ? "Active" : "Inactive"),
+      ];
+      const sorted = [...components].sort((a, b) =>
+        itemName(a.component_item_id).localeCompare(itemName(b.component_item_id)),
+      );
+      if (sorted.length === 0) {
+        rows.push(header);
+        continue;
+      }
+      for (const component of sorted) {
+        componentCount += 1;
+        rows.push([
+          ...header.slice(0, 2),
+          text(itemName(component.component_item_id)),
+          text(measure(component.quantity_required, itemUnit(component.component_item_id))),
+          quantity(component.wastage_percent),
+          ...header.slice(5),
+        ]);
+      }
+    }
+
+    const data: SheetData = [
+      ...heading(
+        "Bills of Materials",
+        `${boms.length} BOM(s) — ${componentCount} component line(s)`,
+      ),
+      [
+        text("Stage", HEADER),
+        text("BOM", HEADER),
+        text("Component", HEADER),
+        text("Quantity", HEADER),
+        text("Wastage %", HEADER),
+        text("Output Item", HEADER),
+        text("Output Qty", HEADER),
+        text("Active", HEADER),
+      ],
+      ...(rows.length === 0 ? [[text("No bills of materials.", MUTED)] as Cell[]] : rows),
+    ];
+
+    return {
+      fileName: `boms_${new Date().toISOString().slice(0, 10)}.xlsx`,
+      buffer: await this.write([
+        {
+          data,
+          sheet: "Bills of Materials",
+          columns: BOM_COLUMNS,
           stickyRowsCount: 6,
           orientation: "landscape",
         },

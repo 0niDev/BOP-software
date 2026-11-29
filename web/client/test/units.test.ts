@@ -192,6 +192,16 @@ test("pack units default from the item unit's scale", () => {
   expect(defaultPackUnit("TABLET")).toBe("UNIT");
 });
 
+test("a quantity reads in g or kg, and other units keep their own label", async () => {
+  const { formatMeasure } = await import("../src/lib/units");
+  expect(formatMeasure(250, "G")).toBe("250 g");
+  expect(formatMeasure(0.5, "KG")).toBe("500 g");
+  expect(formatMeasure(2.5, "KG")).toBe("2.5 kg");
+  expect(formatMeasure(1000, "G")).toBe("1 kg");
+  expect(formatMeasure(500, "ML")).toBe("500 ML");
+  expect(formatMeasure(5, "BOX")).toBe("5 BOX");
+});
+
 test("20 items of 500 g/ml consume 10 kg", () => {
   expect(packsToBulk(20, "KG", 500, "G_ML").bulk).toBe(10);
 });

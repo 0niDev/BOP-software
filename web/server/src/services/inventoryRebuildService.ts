@@ -3,9 +3,10 @@
  *
  * The quantity a company should be holding is not an opinion: it is what it
  * bought, plus what the factory produced, less what it consumed, sold or
- * returned. Finished goods are the factory's business only — what production
- * and packing output, less what was sold — because they are rarely bought.
- * This service does that arithmetic for one date range (November by default),
+ * returned. Every item follows that one rule, finished goods included: the
+ * unpacked bulk a packing order draws on is consumption like any other, and a
+ * bought finished good is still a purchase. This service does that arithmetic
+ * for one date range (November by default),
  * then rewrites the batches to match and posts the value difference to the
  * inventory accounts, in a single transaction whose result is verified before
  * it commits.
@@ -46,12 +47,6 @@ export interface RebuildOptions {
   to: string;
   /** Count stock dated before `from` as the starting balance (default false). */
   keepOpening?: boolean;
-  /**
-   * Also subtract finished goods that were consumed by production/packing.
-   * Off by default: the rule is output − sales, and loose stock packed into a
-   * saleable item would otherwise stay on the books twice.
-   */
-  fgNetConsumption?: boolean;
   createdBy?: number | null;
   /** Allow a second rebuild on top of one that was never restored. */
   force?: boolean;
@@ -248,7 +243,7 @@ CREATE INDEX IF NOT EXISTS idx_rebuild_lines_rebuild ON inventory_rebuild_lines(
    * time, and the same plan `apply()` will use.
    */
   async plan(
-    options: Pick<RebuildOptions, "from" | "to" | "keepOpening" | "fgNetConsumption">,
+    options: Pick<RebuildOptions, "from" | "to" | "keepOpening">,
   ): Promise<RebuildPlan> {
     const from = options.from;
     const to = options.to;
@@ -257,7 +252,6 @@ CREATE INDEX IF NOT EXISTS idx_rebuild_lines_rebuild ON inventory_rebuild_lines(
     }
     if (from > to) throw new ValidationError("The start date is after the end date.");
     const keepOpening = options.keepOpening ?? DEFAULT_OPENING;
-    const fgNetConsumption = options.fgNetConsumption ?? false;
 
     const rows = await this.db.all<ItemRow>(
       `SELECT i.id item_id, i.item_code, i.item_name, i.item_type, i.unit,
@@ -420,20 +414,14 @@ CREATE INDEX IF NOT EXISTS idx_rebuild_lines_rebuild ON inventory_rebuild_lines(
       const opening = keepOpening ? Number(row.opening) : 0;
       const unitCost = Number(row.unit_cost);
 
-      // Finished goods: what the factory made, less what was sold. Raw and
-      // packing materials: what was bought, less what went into production.
-      const target =
-        row.item_type === "FINISHED_GOOD"
-          ? round4(
-              opening +
-                produced -
-                sold +
-                salesReturned -
-                (fgNetConsumption ? productionConsumed + packingConsumed : 0),
-            )
-          : round4(
-              opening + purchased - purchaseReturns + produced - productionConsumed - packingConsumed - sold + salesReturned,
-            );
+      // One rule for every type: what came in (opening, purchases, production
+      // output), less what went out (returns to the supplier, production and
+      // packing consumption, sales), plus what a customer sent back. For
+      // finished goods this is what subtracts the unpacked bulk that packing
+      // consumed — the same item row, so it must come off the same hold.
+      const target = round4(
+        opening + purchased - purchaseReturns + produced - productionConsumed - packingConsumed - sold + salesReturned,
+      );
       const currentQty = Number(row.current_qty);
       const currentValue = money(Number(row.current_value));
       // Stock is never carried at a negative value — the report and the trial
@@ -523,10 +511,10 @@ CREATE INDEX IF NOT EXISTS idx_rebuild_lines_rebuild ON inventory_rebuild_lines(
       warnings.push(`${negative.length} items end up negative — that is the rule, not an error.`);
     }
     const packedFrom = lines.filter((line) => line.flags.includes("packed-from"));
-    if (packedFrom.length > 0 && !fgNetConsumption) {
+    if (packedFrom.length > 0) {
       warnings.push(
-        `${packedFrom.length} finished goods were consumed by packing; under the ` +
-          "finished-goods rule (output − sold) their packing consumption is not subtracted.",
+        `${packedFrom.length} finished goods were consumed by packing; that quantity is ` +
+          "subtracted like any other consumption, so packing more than was produced leaves a negative.",
       );
     }
 
@@ -912,6 +900,12 @@ CREATE INDEX IF NOT EXISTS idx_rebuild_lines_rebuild ON inventory_rebuild_lines(
         ]);
       }
       for (const batchId of snapshot.createdBatchIds) {
+        // The rebuild lines still point at the batch they created; drop them
+        // first or the delete trips the batch_id foreign key.
+        await tx.run("DELETE FROM inventory_rebuild_lines WHERE rebuild_id = ? AND batch_id = ?", [
+          rebuildId,
+          batchId,
+        ]);
         await tx.run("DELETE FROM stock_batches WHERE id = ?", [batchId]);
       }
 

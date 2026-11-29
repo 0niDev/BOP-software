@@ -1875,6 +1875,11 @@ export function createApp(
     sendXlsx(res, file.fileName, file.buffer);
   });
 
+  app.get("/api/reports/boms.xlsx", requireAuth, async (_req, res) => {
+    const file = await reportXlsx.boms();
+    sendXlsx(res, file.fileName, file.buffer);
+  });
+
   app.get("/api/reports/party-ledger.xlsx", requireAuth, async (req, res) => {
     const query = parseBody(
       z.object({

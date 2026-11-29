@@ -55,6 +55,18 @@ export function hasKnownUnit(itemUnit: string): boolean {
   return MEASURES[itemUnit] !== undefined;
 }
 
+/**
+ * A stock quantity as it reads best: mass becomes "250 g" or "2.5 kg", every
+ * other unit stays "500 ML" / "5 BOX" rather than being called a mass.
+ */
+export function formatMeasure(quantity: number, unit: string): string {
+  const measure = MEASURES[unit];
+  if (!measure || measure.dimension !== "mass") return `${quantity} ${unit}`;
+  const grams = quantity * measure.toBase;
+  const inKg = grams >= 1000;
+  return `${Number((inKg ? grams / 1000 : grams).toFixed(3))} ${inKg ? "kg" : "g"}`;
+}
+
 export type PacksBulkResult =
   | { bulk: number; error?: undefined }
   | { bulk: 0; error: string };

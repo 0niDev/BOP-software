@@ -10,6 +10,7 @@ import type { Bom, BomComponent, ConsumptionLine, Item, PackingOrder, Production
 import {
   amountToStockUnit,
   defaultPackUnit,
+  formatMeasure,
   hasKnownUnit,
   packsToBulk,
   PACK_UNITS,
@@ -166,6 +167,18 @@ export default function ManufacturingPage() {
     }
   }
 
+  async function exportBoms() {
+    setExportBusy(true);
+    setError(null);
+    try {
+      saveBlob(await api.bomsXlsx(), `boms_${new Date().toISOString().slice(0, 10)}.xlsx`);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Failed to export the BOMs.");
+    } finally {
+      setExportBusy(false);
+    }
+  }
+
   const pageVisible = usePageVisible();
   useEffect(() => {
     void refresh();
@@ -235,7 +248,8 @@ export default function ManufacturingPage() {
       <ul style={{ margin: 0, paddingLeft: 20 }}>
         {components.map((component) => (
           <li key={component.id}>
-            {itemName(component.component_item_id)} — {component.quantity_required}
+            {itemName(component.component_item_id)} —{" "}
+            {formatMeasure(component.quantity_required, itemUnit(component.component_item_id))}
             {component.wastage_percent > 0 ? ` (+${component.wastage_percent}% wastage)` : ""}
           </li>
         ))}
@@ -1367,6 +1381,9 @@ export default function ManufacturingPage() {
                 onChange={setBomQuery}
                 placeholder="Search BOMs or products…"
               />
+              <button type="button" onClick={() => void exportBoms()} disabled={exportBusy}>
+                {exportBusy ? "Preparing…" : "Export all BOMs (Excel)"}
+              </button>
             </div>
             <table>
               <thead>
@@ -1385,7 +1402,9 @@ export default function ManufacturingPage() {
                       <td>{bom.bom_name}</td>
                       <td>{bom.phase === "PACKING" ? "Packing" : "Formulation"}</td>
                       <td>{itemName(bom.finished_item_id)}</td>
-                      <td className="num">{bom.output_quantity}</td>
+                      <td className="num">
+                        {formatMeasure(bom.output_quantity, itemUnit(bom.finished_item_id))}
+                      </td>
                       <td>
                         <button type="button" onClick={() => void toggleBomComponents(bom.id)}>
                           {expandedBomId === bom.id ? "Hide components" : "Components"}
@@ -2184,7 +2203,7 @@ export default function ManufacturingPage() {
               {viewedBom && (
                 <span className="sub" style={{ fontWeight: 400 }}>
                   {" "}
-                  — per {quantity(viewedBom.output_quantity)} output
+                  — per {formatMeasure(viewedBom.output_quantity, itemUnit(viewedBom.finished_item_id))} output
                 </span>
               )}
             </h3>
@@ -2202,7 +2221,7 @@ export default function ManufacturingPage() {
                     <tr key={line.id}>
                       <td>{itemName(line.component_item_id)}</td>
                       <td className="num">
-                        {quantity(line.quantity_required)} {itemUnit(line.component_item_id)}
+                        {formatMeasure(line.quantity_required, itemUnit(line.component_item_id))}
                       </td>
                       <td className="num">{line.wastage_percent}%</td>
                     </tr>

@@ -6,10 +6,10 @@
 //   npm -w @bop-erp/server run rebuild:inventory -- --list
 //
 // Quantity per item = purchased − purchase returns + produced − consumed − sold
-// + sales returned, for documents dated inside the range only. Finished goods
-// use their own rule — production and packing output, less sales — because the
-// factory is where they come from. October is not read at all. Stock dated
-// before the range joins only with --keep-opening.
+// + sales returned, for documents dated inside the range only. One rule for
+// every item type: production and packing consumption both come off, including
+// the unpacked bulk a packing order draws on. October is not read at all. Stock
+// dated before the range joins only with --keep-opening.
 //
 // The dry run writes a per-item CSV; --apply takes a JSON snapshot first, then
 // rewrites batches and movements and posts the value difference to the inventory
@@ -29,7 +29,6 @@ const value = (name: string): string | undefined => {
 const apply = flag("--apply");
 const force = flag("--force");
 const keepOpening = flag("--keep-opening");
-const fgNetConsumption = flag("--fg-net-consumption");
 const from = value("--from") ?? "2026-11-01";
 const to = value("--to") ?? "2026-11-30";
 const restoreArg = value("--restore");
@@ -77,7 +76,7 @@ async function main(): Promise<void> {
     return;
   }
 
-  const plan = await service.plan({ from, to, keepOpening, fgNetConsumption });
+  const plan = await service.plan({ from, to, keepOpening });
 
   console.log(`\n### Money`);
   console.log("  account  type                quantity   target value    book value         delta");
@@ -146,7 +145,7 @@ async function main(): Promise<void> {
     return;
   }
 
-  const result = await service.apply({ from, to, keepOpening, fgNetConsumption, force });
+  const result = await service.apply({ from, to, keepOpening, force });
   console.log(
     `\nRebuild #${result.rebuildId} written: ${result.changedItems} batch changes, ` +
       `${qty(result.totalQuantity)} qty, value ${money(result.totalValue)}, ` +

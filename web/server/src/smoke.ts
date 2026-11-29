@@ -626,6 +626,7 @@ async function main(): Promise<void> {
       "/api/reports/cash-book.xlsx",
       "/api/reports/export-all.xlsx",
       "/api/reports/production-packing.xlsx",
+      "/api/reports/boms.xlsx",
       "/api/items/export.xlsx",
     ]) {
       const res = await fetch(`${base}${path}`, { headers });

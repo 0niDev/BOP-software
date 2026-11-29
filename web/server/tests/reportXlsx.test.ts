@@ -501,6 +501,61 @@ describe("xlsx report exports", () => {
     expect(text).toContain("Report Carton");
   });
 
+  it("exports every BOM with its components in g or kg", async () => {
+    const items = new ItemService(ctx.db);
+    const grams = await items.create({
+      itemName: "BOM Gram Component",
+      itemType: "RAW_MATERIAL",
+      unit: "G",
+      purchasePrice: 1,
+    });
+    const kilos = await items.create({
+      itemName: "BOM Kilo Component",
+      itemType: "RAW_MATERIAL",
+      unit: "KG",
+      purchasePrice: 1,
+    });
+    const manufacturing = new ManufacturingService(ctx.db);
+    await manufacturing.createBom({
+      bomName: "Export Mass BOM",
+      finishedItemId: ctx.ids.itemId,
+      outputQuantity: 10,
+      components: [
+        { componentItemId: grams.id, quantityRequired: 250 },
+        { componentItemId: kilos.id, quantityRequired: 2.5, wastagePercent: 5 },
+      ],
+    });
+    const inactive = await manufacturing.createBom({
+      bomName: "Export Inactive BOM",
+      finishedItemId: ctx.ids.itemId,
+      outputQuantity: 1,
+      components: [{ componentItemId: grams.id, quantityRequired: 500 }],
+    });
+    // Inactive BOMs still export, flagged rather than hidden.
+    await ctx.db.run("UPDATE bill_of_materials SET is_active = 0 WHERE id = ?", [inactive.id]);
+
+    const file = await xlsx.boms();
+    expect(file.fileName).toMatch(/^boms_\d{4}-\d{2}-\d{2}\.xlsx$/);
+    const files = open(file.buffer);
+    expect(sheetNames(files)).toEqual(["Bills of Materials"]);
+    const text = strings(files);
+    for (const value of [
+      "Export Mass BOM",
+      "BOM Gram Component",
+      "BOM Kilo Component",
+      "250 g",
+      "2.5 kg",
+      "500 g",
+      "Formulation",
+      "Active",
+      "Inactive",
+    ]) {
+      expect(text).toContain(value);
+    }
+    // Wastage is a real number, so the column sorts.
+    expect(worksheet(files)).toContain("<v>5</v>");
+  });
+
   it("applies the Items page stock filter to the inventory workbook", async () => {    const zero = await xlsx.inventory({ stock: "zero" });
     const inStock = await xlsx.inventory({ stock: "in" });
     const zeroText = strings(open(zero.buffer));
