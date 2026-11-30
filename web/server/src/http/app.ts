@@ -1696,6 +1696,16 @@ export function createApp(
     res.json(await reports.partyLedger(query.partyId, dateRangeQuery(req).from, dateRangeQuery(req).to));
   });
 
+  /** The sub-ledger behind one CoA group (level 3) or leaf (level 4). */
+  app.get("/api/reports/account-ledger", requireAuth, async (req, res) => {
+    const query = parseBody(
+      z.object({ accountId: z.coerce.number().int().positive() }),
+      req.query,
+    );
+    const { from, to } = dateRangeQuery(req);
+    res.json(await reports.accountLedger(query.accountId, from, to));
+  });
+
   app.get("/api/reports/party-product-sales", requireAuth, async (req, res) => {
     const { from, to } = dateRangeQuery(req);
     res.json(await reports.partyProductSales(from, to));
@@ -1877,6 +1887,21 @@ export function createApp(
 
   app.get("/api/reports/boms.xlsx", requireAuth, async (_req, res) => {
     const file = await reportXlsx.boms();
+    sendXlsx(res, file.fileName, file.buffer);
+  });
+
+  app.get("/api/reports/account-ledger.xlsx", requireAuth, async (req, res) => {
+    const query = parseBody(
+      z.object({ accountId: z.coerce.number().int().positive() }),
+      req.query,
+    );
+    const { from, to } = dateRangeQuery(req);
+    const file = await reportXlsx.accountLedger({
+      kind: "account-ledger",
+      accountId: query.accountId,
+      from,
+      to,
+    });
     sendXlsx(res, file.fileName, file.buffer);
   });
 

@@ -52,7 +52,7 @@ export async function buildReportsBundle(
     trialBalance: await reports.trialBalanceFrom(periodRows, from, to),
     profitAndLoss: reports.profitAndLossFrom(periodRows),
     balanceSheet: reports.balanceSheetFrom(sheetRows),
-    customPl: await custom.buildFromRows("PL", periodRows),
+    customPl: await custom.buildFromRows("PL", periodRows, { from, to }),
     customBs: await custom.buildFromRows("BS", sheetRows, { asAt }),
   };
 }

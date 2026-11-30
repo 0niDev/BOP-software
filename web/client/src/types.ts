@@ -644,6 +644,30 @@ export interface LedgerEntry {
   beforeOpening?: boolean;
 }
 
+/** One posted line of a chart account's sub-ledger. */
+export interface AccountLedgerRow extends LedgerEntry {
+  /** Sub-account the line hit: the picked account or one below it. */
+  accountCode: string;
+  accountName: string;
+}
+
+/** The working behind one level-3/4 chart account, date by date. */
+export interface AccountLedger {
+  accountId: number;
+  accountCode: string;
+  accountName: string;
+  accountType: AccountType;
+  level: number;
+  accountCount: number;
+  entries: AccountLedgerRow[];
+  totalDebit: number;
+  totalCredit: number;
+  /** Balance carried in (debit-positive), the opening row. */
+  openingBalance: number;
+  /** Balance after the last line (debit-positive). */
+  closingBalance: number;
+}
+
 /** One party's ledger + closing balance inside the all-parties report. */
 export interface PartyLedgerWithBalance {
   partyId: number;

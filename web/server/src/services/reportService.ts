@@ -1,7 +1,15 @@
 import type { Row, SqlDatabase } from "../db/types.js";
 import { formatDayMonthYear } from "../domain/dateValidation.js";
-import { SystemAccountCodes, type ItemType, type PartyType } from "../domain/enums.js";
+import {
+  SystemAccountCodes,
+  isDebitNormal,
+  type AccountType,
+  type ItemType,
+  type PartyType,
+} from "../domain/enums.js";
 import { Decimal, round2, sideOf, toStorage } from "../domain/money.js";
+import { NotFoundError } from "../domain/errors.js";
+import { AccountRepository, type AccountRow } from "../repositories/accountRepository.js";
 import { PartyRepository, type PartyRow } from "../repositories/partyRepository.js";
 import { SystemAccountResolver } from "../repositories/systemAccounts.js";
 import {
@@ -93,6 +101,21 @@ export interface MaterialsConsumptionResult {
   total: MaterialsConsumptionRow;
 }
 
+/** What the manufacturing orders dated in a period consumed, at their own posted cost. */
+export interface OrderConsumptionValue {
+  from: string;
+  to: string | null;
+  rawMaterials: number;
+  packingMaterials: number;
+  /** Raw + packing, the value of the complete order-consumption method. */
+  total: number;
+  rawQuantity: number;
+  packingQuantity: number;
+  orderCount: number;
+  /** Quantity consumed from batches carrying no cost, so `total` understates it. */
+  unpricedQuantity: number;
+}
+
 /** One party's ledger with its closing balance, for the all-parties report. */
 export interface PartyLedgerWithBalance {
   partyId: number;
@@ -146,6 +169,34 @@ export interface LedgerEntry {
   settled?: boolean;
   /** Dated before the party's opening date: shown, but the balance ignores it. */
   beforeOpening?: boolean;
+}
+
+/** One posted line of a chart account's sub-ledger, with the account it hit. */
+export interface AccountLedgerRow extends LedgerEntry {
+  /** Sub-account the line was posted to: the picked account or one below it. */
+  accountCode: string;
+  accountName: string;
+}
+
+/** The working behind one level-3/4 chart account, date by date. */
+export interface AccountLedgerResult {
+  accountId: number;
+  accountCode: string;
+  accountName: string;
+  accountType: AccountType;
+  /** CoA level of the picked account: 3 for a group, 4 for a leaf. */
+  level: number;
+  /** Accounts covered: the picked one plus every sub-account. */
+  accountCount: number;
+  /** Detail lines in the period, the "Opening balance" row first. */
+  entries: AccountLedgerRow[];
+  /** Period movement, excluding the opening row. */
+  totalDebit: number;
+  totalCredit: number;
+  /** Balance carried in (the opening row), debit-positive. */
+  openingBalance: number;
+  /** Closing balance, debit-positive. */
+  closingBalance: number;
 }
 
 /** Which report a party's closing balance belongs on. */
@@ -616,54 +667,7 @@ export class ReportService {
     // dated in the period actually took off the shelf, priced at the unit cost
     // their consumption rows were posted at. This one follows the bills of
     // materials and the FIFO layers instead of the inventory account's balance.
-    const orderUsage = new Map<
-      string,
-      { qty: number; value: number; lines: number; orders: number; unpricedQty: number }
-    >();
-    const usageRows = await this.db.all<{
-      item_type: string;
-      qty: number;
-      value: number;
-      lines: number;
-      orders: number;
-      unpriced_qty: number;
-    }>(
-      `SELECT i.item_type,
-              ROUND(SUM(c.quantity_consumed), 4) qty,
-              ROUND(SUM(c.quantity_consumed * c.unit_cost), 2) value,
-              COUNT(*) lines,
-              COUNT(DISTINCT c.order_id) orders,
-              ROUND(SUM(CASE WHEN c.unit_cost > 0 THEN 0 ELSE c.quantity_consumed END), 4) unpriced_qty
-         FROM (
-           SELECT po.id AS order_id, po.manufacturing_date, pc.component_item_id,
-                  pc.quantity_consumed, pc.unit_cost
-             FROM production_consumption pc
-             JOIN production_orders po ON po.id = pc.production_order_id
-            WHERE po.company_id = ?
-           UNION ALL
-           SELECT pk.id, pk.manufacturing_date, kc.component_item_id,
-                  kc.quantity_consumed, kc.unit_cost
-             FROM packing_consumption kc
-             JOIN packing_orders pk ON pk.id = kc.packing_order_id
-            WHERE pk.company_id = ?
-         ) c
-         JOIN items i ON i.id = c.component_item_id
-        WHERE i.company_id = ?
-          AND c.manufacturing_date >= ?
-          AND (? IS NULL OR c.manufacturing_date <= ?)
-          AND i.item_type IN ('RAW_MATERIAL', 'PACKING_MATERIAL')
-        GROUP BY i.item_type`,
-      [this.companyId, this.companyId, this.companyId, start, end, end],
-    );
-    for (const row of usageRows) {
-      orderUsage.set(row.item_type, {
-        qty: Number(row.qty ?? 0),
-        value: Number(row.value ?? 0),
-        lines: Number(row.lines ?? 0),
-        orders: Number(row.orders ?? 0),
-        unpricedQty: Number(row.unpriced_qty ?? 0),
-      });
-    }
+    const orderUsage = await this.orderUsage(start, end);
 
     const rows: MaterialsConsumptionRow[] = (
       [
@@ -731,6 +735,106 @@ export class ReportService {
     };
 
     return { from: start, to: end, rows, total };
+  }
+
+  /**
+   * The order-consumption value for a period: what the production and packing
+   * orders dated inside it actually drew from the store, priced line by line at
+   * the unit cost each consumption row was posted at. This is the figure the
+   * P&L uses for its material cost of sales instead of the periodic books one.
+   * The books begin on 1 November 2026, so the period is clamped to that date.
+   */
+  async orderConsumption(
+    from?: string | null,
+    to?: string | null,
+  ): Promise<OrderConsumptionValue> {
+    const start = from && from > CONSUMPTION_CUTOVER_DATE ? from : CONSUMPTION_CUTOVER_DATE;
+    const end = to || null;
+    const empty: OrderConsumptionValue = {
+      from: start,
+      to: end,
+      rawMaterials: 0,
+      packingMaterials: 0,
+      total: 0,
+      rawQuantity: 0,
+      packingQuantity: 0,
+      orderCount: 0,
+      unpricedQuantity: 0,
+    };
+    if (end !== null && end < CONSUMPTION_CUTOVER_DATE) return empty;
+
+    const usage = await this.orderUsage(start, end);
+    const raw = usage.get("RAW_MATERIAL");
+    const packing = usage.get("PACKING_MATERIAL");
+    const rawMaterials = toStorage(round2(raw?.value ?? 0));
+    const packingMaterials = toStorage(round2(packing?.value ?? 0));
+    return {
+      from: start,
+      to: end,
+      rawMaterials,
+      packingMaterials,
+      total: toStorage(round2(rawMaterials + packingMaterials)),
+      rawQuantity: toStorage(round2(raw?.qty ?? 0)),
+      packingQuantity: toStorage(round2(packing?.qty ?? 0)),
+      orderCount: (raw?.orders ?? 0) + (packing?.orders ?? 0),
+      unpricedQuantity: toStorage(round2((raw?.unpricedQty ?? 0) + (packing?.unpricedQty ?? 0))),
+    };
+  }
+
+  /** Consumption rows of the production and packing orders in a period, by material type. */
+  private async orderUsage(
+    start: string,
+    end: string | null,
+  ): Promise<Map<string, { qty: number; value: number; lines: number; orders: number; unpricedQty: number }>> {
+    const usage = new Map<
+      string,
+      { qty: number; value: number; lines: number; orders: number; unpricedQty: number }
+    >();
+    const usageRows = await this.db.all<{
+      item_type: string;
+      qty: number;
+      value: number;
+      lines: number;
+      orders: number;
+      unpriced_qty: number;
+    }>(
+      `SELECT i.item_type,
+              ROUND(SUM(c.quantity_consumed), 4) qty,
+              ROUND(SUM(c.quantity_consumed * c.unit_cost), 2) value,
+              COUNT(*) lines,
+              COUNT(DISTINCT c.order_id) orders,
+              ROUND(SUM(CASE WHEN c.unit_cost > 0 THEN 0 ELSE c.quantity_consumed END), 4) unpriced_qty
+         FROM (
+           SELECT po.id AS order_id, po.manufacturing_date, pc.component_item_id,
+                  pc.quantity_consumed, pc.unit_cost
+             FROM production_consumption pc
+             JOIN production_orders po ON po.id = pc.production_order_id
+            WHERE po.company_id = ?
+           UNION ALL
+           SELECT pk.id, pk.manufacturing_date, kc.component_item_id,
+                  kc.quantity_consumed, kc.unit_cost
+             FROM packing_consumption kc
+             JOIN packing_orders pk ON pk.id = kc.packing_order_id
+            WHERE pk.company_id = ?
+         ) c
+         JOIN items i ON i.id = c.component_item_id
+        WHERE i.company_id = ?
+          AND c.manufacturing_date >= ?
+          AND (? IS NULL OR c.manufacturing_date <= ?)
+          AND i.item_type IN ('RAW_MATERIAL', 'PACKING_MATERIAL')
+        GROUP BY i.item_type`,
+      [this.companyId, this.companyId, this.companyId, start, end, end],
+    );
+    for (const row of usageRows) {
+      usage.set(row.item_type, {
+        qty: Number(row.qty ?? 0),
+        value: Number(row.value ?? 0),
+        lines: Number(row.lines ?? 0),
+        orders: Number(row.orders ?? 0),
+        unpricedQty: Number(row.unpriced_qty ?? 0),
+      });
+    }
+    return usage;
   }
 
   /**
@@ -895,6 +999,175 @@ export class ReportService {
       return Number(a.entry_id ?? 0) - Number(b.entry_id ?? 0);
     });
     return this.withRunningBalance(combined, { openingDate });
+  }
+
+  /**
+   * The working behind one chart account, date by date: the account's own
+   * posted lines plus every sub-account's, with a running balance. This is the
+   * sub-ledger for a level-3 group or a level-4 leaf.
+   *
+   * The balance is debit-positive throughout — the sign LedgerEntry.balance
+   * uses — so a liability group reads negative for its credit balance. The
+   * opening row carries the accounts' stored opening balances plus everything
+   * posted before `from`; the period columns are exactly what moved inside the
+   * window, and closing = opening + debits − credits.
+   */
+  async accountLedger(
+    accountId: number,
+    from?: string | null,
+    to?: string | null,
+  ): Promise<AccountLedgerResult> {
+    const accounts = await new AccountRepository(this.db).listForCompany(this.companyId, false);
+    const byId = new Map(accounts.map((account) => [account.id, account]));
+    const picked = byId.get(accountId);
+    if (!picked) throw new NotFoundError(`Account ${accountId} not found.`);
+
+    // The picked account and every sub-account beneath it, at any depth.
+    const childrenByParent = new Map<number, number[]>();
+    for (const account of accounts) {
+      const parentId = account.parent_account_id;
+      if (parentId == null || !byId.has(parentId)) continue;
+      childrenByParent.set(parentId, [...(childrenByParent.get(parentId) ?? []), account.id]);
+    }
+    const covered: number[] = [];
+    const collect = (id: number): void => {
+      covered.push(id);
+      for (const child of childrenByParent.get(id) ?? []) collect(child);
+    };
+    collect(picked.id);
+
+    // CoA depth: a root is level 1, so a group sits at 3 and its leaves at 4.
+    let level = 1;
+    let cursor: AccountRow | undefined = picked;
+    const seen = new Set<number>([picked.id]);
+    while (cursor?.parent_account_id != null) {
+      const parent = byId.get(cursor.parent_account_id);
+      if (!parent || seen.has(parent.id)) break;
+      seen.add(parent.id);
+      level += 1;
+      cursor = parent;
+    }
+
+    const marks = covered.map(() => "?").join(", ");
+    // Stored openings are in each account's normal sign; the ledger is
+    // debit-positive, so credit-normal accounts enter negated.
+    let opening = covered.reduce((acc, id) => {
+      const account = byId.get(id)!;
+      const stored = new Decimal(Number(account.opening_balance ?? 0));
+      return acc.plus(isDebitNormal(account.account_type) ? stored : stored.negated());
+    }, new Decimal(0));
+
+    if (from) {
+      const before = await this.db.get<{ debit: number; credit: number }>(
+        `SELECT COALESCE(SUM(jel.debit), 0) AS debit, COALESCE(SUM(jel.credit), 0) AS credit
+           FROM journal_entry_lines jel
+           JOIN journal_entries je ON je.id = jel.journal_entry_id
+          WHERE je.company_id = ? AND je.is_posted = 1
+            AND je.entry_date < ?
+            AND jel.account_id IN (${marks})`,
+        [this.companyId, from, ...covered],
+      );
+      opening = opening
+        .plus(new Decimal(Number(before?.debit ?? 0)))
+        .minus(new Decimal(Number(before?.credit ?? 0)));
+    }
+
+    const params: Array<string | number> = [this.companyId, ...covered];
+    let sql = `
+      SELECT je.entry_date AS date, je.id AS entry_id, je.voucher_number, je.voucher_type,
+             COALESCE(jel.description, je.narration) AS description,
+             COALESCE(si.notes, pi.notes, pay.notes, rc.notes) AS notes,
+             jel.debit, jel.credit,
+             a.account_code, a.account_name
+        FROM journal_entry_lines jel
+        JOIN journal_entries je ON je.id = jel.journal_entry_id
+        JOIN accounts a ON a.id = jel.account_id
+        LEFT JOIN sales_invoices si
+               ON je.source_table = 'sales_invoices' AND si.id = je.source_id
+        LEFT JOIN purchase_invoices pi
+               ON je.source_table = 'purchase_invoices' AND pi.id = je.source_id
+        LEFT JOIN payments pay
+               ON je.voucher_type = 'PAYMENT' AND pay.company_id = je.company_id
+              AND pay.voucher_number = je.voucher_number
+        LEFT JOIN receipts rc
+               ON je.voucher_type = 'RECEIPT' AND rc.company_id = je.company_id
+              AND rc.voucher_number = je.voucher_number
+       WHERE je.company_id = ? AND je.is_posted = 1
+         AND jel.account_id IN (${marks})`;
+    if (from) {
+      sql += " AND je.entry_date >= ?";
+      params.push(from);
+    }
+    if (to) {
+      sql += " AND je.entry_date <= ?";
+      params.push(to);
+    }
+    sql += " ORDER BY je.entry_date, je.id, jel.id";
+    const rows = await this.db.all<{
+      date: string;
+      voucher_number: string;
+      voucher_type: string;
+      description: string | null;
+      notes: string | null;
+      debit: number;
+      credit: number;
+      account_code: string;
+      account_name: string;
+    }>(sql, params);
+
+    const entries: AccountLedgerRow[] = [
+      {
+        // With no start date the opening has no date of its own, so it prints
+        // first as the report's header row.
+        date: from ?? "",
+        voucherNumber: "",
+        voucherType: "OPENING",
+        description: "Opening balance",
+        notes: null,
+        debit: toStorage(opening.greaterThan(0) ? opening : new Decimal(0)),
+        credit: toStorage(opening.lessThan(0) ? opening.abs() : new Decimal(0)),
+        balance: toStorage(opening),
+        accountCode: picked.account_code,
+        accountName: picked.account_name,
+      },
+    ];
+
+    let running = opening;
+    let totalDebit = new Decimal(0);
+    let totalCredit = new Decimal(0);
+    for (const row of rows) {
+      const debit = new Decimal(Number(row.debit ?? 0));
+      const credit = new Decimal(Number(row.credit ?? 0));
+      totalDebit = totalDebit.plus(debit);
+      totalCredit = totalCredit.plus(credit);
+      running = running.plus(debit).minus(credit);
+      entries.push({
+        date: String(row.date ?? ""),
+        voucherNumber: String(row.voucher_number ?? ""),
+        voucherType: String(row.voucher_type ?? ""),
+        description: row.description ?? null,
+        notes: row.notes ?? null,
+        debit: toStorage(debit),
+        credit: toStorage(credit),
+        balance: toStorage(running),
+        accountCode: String(row.account_code),
+        accountName: String(row.account_name),
+      });
+    }
+
+    return {
+      accountId: picked.id,
+      accountCode: picked.account_code,
+      accountName: picked.account_name,
+      accountType: picked.account_type,
+      level,
+      accountCount: covered.length,
+      entries,
+      totalDebit: toStorage(totalDebit),
+      totalCredit: toStorage(totalCredit),
+      openingBalance: toStorage(opening),
+      closingBalance: toStorage(running),
+    };
   }
 
   /**

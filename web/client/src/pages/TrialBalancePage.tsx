@@ -8,7 +8,7 @@ import { saveBlob } from "../lib/download";
 import { formatDate, moneySide, sideOf } from "../lib/format";
 import { usePageVisible } from "../lib/pageVisibility";
 import { exportPeriods } from "../lib/periods";
-import type { AccountType, AllPartyLedgers, BalanceSheet, CustomReport, CustomReportKind, LedgerEntry, Party, PartyBalance, PartyLedgerWithBalance, PartyProductSales, PartyType, ProfitAndLoss, TrialBalance, TrialBalanceRow } from "../types";
+import type { Account, AccountLedger, AccountLedgerRow, AccountType, AllPartyLedgers, BalanceSheet, CustomReport, CustomReportKind, LedgerEntry, Party, PartyBalance, PartyLedgerWithBalance, PartyProductSales, PartyType, ProfitAndLoss, TrialBalance, TrialBalanceRow } from "../types";
 
 /** Chart-of-accounts order: assets, liabilities, equity, revenue, expenses. */
 const COA_ORDER: AccountType[] = ["ASSET", "LIABILITY", "EQUITY", "REVENUE", "EXPENSE"];
@@ -297,6 +297,94 @@ function AllPartyLedgerTable({
         </tr>
       </tfoot>
     </table>
+  );
+}
+
+/**
+ * Accounts a sub-ledger report can be run for: the CoA level-3 groups and their
+ * level-4 leaves. `depth` comes from the parent chain, so the level is the same
+ * one the CoA page prints.
+ */
+export function ledgerAccounts(accounts: readonly Account[]): Array<Account & { depth: number }> {
+  const byId = new Map(accounts.map((account) => [account.id, account]));
+  const depthOf = (account: Account): number => {
+    let depth = 1;
+    let cursor: Account | undefined = account;
+    const seen = new Set<number>([account.id]);
+    while (cursor?.parent_account_id != null) {
+      const parent = byId.get(cursor.parent_account_id);
+      if (!parent || seen.has(parent.id)) break;
+      seen.add(parent.id);
+      depth += 1;
+      cursor = parent;
+    }
+    return depth;
+  };
+  return accounts
+    .map((account) => ({ ...account, depth: depthOf(account) }))
+    .filter((account) => account.depth === 3 || account.depth === 4)
+    .sort(
+      (a, b) =>
+        COA_ORDER.indexOf(a.account_type) - COA_ORDER.indexOf(b.account_type) ||
+        a.account_code.localeCompare(b.account_code, undefined, { numeric: true }),
+    );
+}
+
+/** The working behind one CoA account: opening row, dated lines, closing total. */
+function AccountLedgerTable({ report }: { report: AccountLedger }) {
+  const group = report.accountCount > 1;
+  const columns = group ? 9 : 8;
+  return (
+    <>
+      <p style={{ opacity: 0.7, fontSize: 12 }}>
+        {report.accountName} ({report.accountCode}) · level {report.level} ·{" "}
+        {report.accountCount} account{report.accountCount === 1 ? "" : "s"} · opening{" "}
+        {moneySide(report.openingBalance)} · closing {moneySide(report.closingBalance)}
+      </p>
+      <table>
+        <thead>
+          <tr>
+            <th>Date</th>
+            <th>Voucher</th>
+            <th>Type</th>
+            {group && <th>Account</th>}
+            <th>Description</th>
+            <th>Notes</th>
+            <th className="num">Debit</th>
+            <th className="num">Credit</th>
+            <th className="num">Balance</th>
+          </tr>
+        </thead>
+        <tbody>
+          {report.entries.map((row: AccountLedgerRow, index) => (
+            <tr
+              key={`${row.voucherNumber}-${index}`}
+              style={row.voucherType === "OPENING" ? { fontWeight: 600 } : undefined}
+            >
+              <td>{row.date ? formatDate(row.date) : "—"}</td>
+              <td>{row.voucherNumber || "—"}</td>
+              <td>{row.voucherType}</td>
+              {group && (
+                <td title={row.accountName}>{`${row.accountCode} · ${row.accountName}`}</td>
+              )}
+              <td>{row.description ?? "—"}</td>
+              <td>{row.notes ?? "—"}</td>
+              <td className="num">{amount(row.debit)}</td>
+              <td className="num">{amount(row.credit)}</td>
+              <td className="num">{moneySide(row.balance)}</td>
+            </tr>
+          ))}
+        </tbody>
+        <tfoot>
+          <tr className="total">
+            <td colSpan={columns - 3}>Period movement</td>
+            <td className="num">{money(report.totalDebit)}</td>
+            <td className="num">{money(report.totalCredit)}</td>
+            <td className="num">{moneySide(report.closingBalance)}</td>
+          </tr>
+        </tfoot>
+      </table>
+    </>
   );
 }
 
@@ -624,6 +712,7 @@ export default function TrialBalancePage({ section = "reports" }: { section?: Re
   const showTb = showListing || section === "report-trial-balance";
   const showPl = showListing || section === "report-profit-loss";
   const showBs = showListing || section === "report-balance-sheet";
+  const showAccountLedger = showAll || section === "report-account-ledger";
   const showParty = showAll || section === "report-party-ledger";
   const showAllParties = showAll || section === "report-party-ledger-all";
   const showPartyProducts = showAll || section === "report-party-product-sales";
@@ -655,6 +744,14 @@ export default function TrialBalancePage({ section = "reports" }: { section?: Re
   const [to, setTo] = useState("");
   const [asAt, setAsAt] = useState("");
   const [reportsBusy, setReportsBusy] = useState(false);
+
+  // Account (CoA group/leaf) sub-ledger.
+  const [accounts, setAccounts] = useState<Account[]>([]);
+  const [alAccountId, setAlAccountId] = useState<number | null>(null);
+  const [alFrom, setAlFrom] = useState("");
+  const [alTo, setAlTo] = useState("");
+  const [alReport, setAlReport] = useState<AccountLedger | null>(null);
+  const [alBusy, setAlBusy] = useState(false);
 
   const [partyId, setPartyId] = useState<number | null>(null);
   const [ledgerFrom, setLedgerFrom] = useState("");
@@ -745,6 +842,34 @@ export default function TrialBalancePage({ section = "reports" }: { section?: Re
       .catch((err) => setError(errorMessage(err, "Failed to load parties.")));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pageVisible]);
+
+  // The picker's list only matters on this section, so it loads on demand.
+  useEffect(() => {
+    if (!showAccountLedger || accounts.length > 0) return;
+    api
+      .accounts()
+      .then((list) => {
+        setAccounts(list);
+        const first = ledgerAccounts(list)[0];
+        if (first) setAlAccountId(first.id);
+      })
+      .catch((err) => setError(errorMessage(err, "Failed to load accounts.")));
+  }, [showAccountLedger, accounts.length]);
+
+  async function loadAccountLedger(): Promise<void> {
+    if (alAccountId == null) return;
+    setAlBusy(true);
+    setError(null);
+    try {
+      setAlReport(
+        await api.accountLedger(alAccountId, alFrom || undefined, alTo || undefined),
+      );
+    } catch (err) {
+      setError(errorMessage(err, "Failed to load the account ledger."));
+    } finally {
+      setAlBusy(false);
+    }
+  }
 
   async function loadLedger(): Promise<void> {
     if (partyId == null) return;
@@ -1317,6 +1442,62 @@ export default function TrialBalancePage({ section = "reports" }: { section?: Re
             advance) prints on that side.
           </p>
         )}
+      </div>
+      )}
+
+      {showAccountLedger && (
+      <div className="card" id="report-account-ledger">
+        <h2>Account Ledger</h2>
+        <div className="row" style={{ flexWrap: "wrap" }}>
+          <div style={{ minWidth: 320 }}>
+            <label>Account (CoA level 3 or 4)</label>
+            <SearchableSelect
+              value={alAccountId == null ? "" : String(alAccountId)}
+              onChange={(next) => setAlAccountId(next ? Number(next) : null)}
+              placeholder="Select an account"
+              emptyText="No matching account"
+              options={ledgerAccounts(accounts).map((account) => ({
+                value: String(account.id),
+                label: `${account.display_code ?? account.account_code} · ${account.account_name} · ${TYPE_LABELS[account.account_type]}`,
+              }))}
+            />
+          </div>
+          <div>
+            <label>From</label>
+            <input type="date" value={alFrom} onChange={(e) => setAlFrom(e.target.value)} />
+          </div>
+          <div>
+            <label>To</label>
+            <input type="date" value={alTo} onChange={(e) => setAlTo(e.target.value)} />
+          </div>
+          <button
+            className="primary"
+            onClick={() => void loadAccountLedger()}
+            disabled={alBusy || alAccountId == null}
+          >
+            {alBusy ? "Loading…" : "Load ledger"}
+          </button>
+          <button
+            onClick={() => {
+              if (alAccountId == null) return;
+              void exportXlsx(
+                "account-ledger",
+                () => api.accountLedgerXlsx(alAccountId, alFrom || undefined, alTo || undefined),
+                `account-ledger_${periodTag(alFrom, alTo)}.xlsx`,
+              );
+            }}
+            disabled={xlsxBusy !== null || alAccountId == null}
+          >
+            {xlsxBusy === "account-ledger" ? "Preparing…" : "Export Excel"}
+          </button>
+        </div>
+        <p style={{ opacity: 0.7, fontSize: 12, marginBottom: 12 }}>
+          Every posted line for the account and its sub-accounts, date by date,
+          with the opening balance carried in and a running balance. A group
+          (level 3) shows each line's own sub-account. Leave the dates empty for
+          the full history.
+        </p>
+        {alReport && <AccountLedgerTable report={alReport} />}
       </div>
       )}
 

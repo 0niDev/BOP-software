@@ -1,5 +1,6 @@
 import type {
   Account,
+  AccountLedger,
   AccountType,
   AllPartyLedgers,
   Asset,
@@ -955,6 +956,13 @@ export const api = {
     if (to) params.set("to", to);
     return request<LedgerEntry[]>(`/api/reports/party-ledger?${params.toString()}`);
   },
+  /** The sub-ledger behind one CoA group (level 3) or leaf (level 4). */
+  accountLedger: (accountId: number, from?: string, to?: string) => {
+    const params = new URLSearchParams({ accountId: String(accountId) });
+    if (from) params.set("from", from);
+    if (to) params.set("to", to);
+    return request<AccountLedger>(`/api/reports/account-ledger?${params.toString()}`);
+  },
   materialsConsumption: (from?: string, to?: string) => {
     const params = new URLSearchParams();
     if (from) params.set("from", from);
@@ -1088,6 +1096,12 @@ export const api = {
     if (from) params.set("from", from);
     if (to) params.set("to", to);
     return requestBlob(`/api/reports/party-ledger.xlsx?${params.toString()}`);
+  },
+  accountLedgerXlsx: (accountId: number, from?: string, to?: string) => {
+    const params = new URLSearchParams({ accountId: String(accountId) });
+    if (from) params.set("from", from);
+    if (to) params.set("to", to);
+    return requestBlob(`/api/reports/account-ledger.xlsx?${params.toString()}`);
   },
   partyLedgerAllXlsx: (from?: string, to?: string, showOpening = false, type?: PartyType) => {
     const params = new URLSearchParams();

@@ -43,6 +43,7 @@ export type ReportPage =
   | "reports"
   | "listing"
   | "report-trial-balance"
+  | "report-account-ledger"
   | "report-party-ledger"
   | "report-party-ledger-all"
   | "report-payables"

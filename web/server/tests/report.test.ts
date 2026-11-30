@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { insertRow } from "../src/repositories/base.js";
+import { AccountingService } from "../src/services/accountingService.js";
+import { AccountService } from "../src/services/accountService.js";
 import { ItemService } from "../src/services/itemService.js";
 import { PartyService } from "../src/services/partyService.js";
 import { PaymentService } from "../src/services/paymentService.js";
@@ -101,6 +103,110 @@ describe("ReportService", () => {
     expect(ledger[1]!.credit).toBe(300);
     expect(ledger[1]!.balance).toBe(0);
     expect(ledger[1]!.notes).toBe("Collected by hand");
+  });
+
+  it("prints the working behind a CoA group and its sub-accounts, date by date", async () => {
+    const accounts = new AccountService(ctx.db);
+    const accounting = new AccountingService(ctx.db);
+    const root = await accounts.create({
+      accountCode: "9100",
+      accountName: "Factory",
+      accountType: "EXPENSE",
+    });
+    const branch = await accounts.create({
+      accountCode: "9101",
+      accountName: "Factory Overheads",
+      accountType: "EXPENSE",
+      parentAccountId: root.id,
+    });
+    const group = await accounts.create({
+      accountCode: "910101",
+      accountName: "Wages",
+      accountType: "EXPENSE",
+      parentAccountId: branch.id,
+    });
+    const operators = await accounts.create({
+      accountCode: "9101011",
+      accountName: "Machine operators",
+      accountType: "EXPENSE",
+      parentAccountId: group.id,
+      openingBalance: 500,
+    });
+    const helpers = await accounts.create({
+      accountCode: "9101012",
+      accountName: "Helpers",
+      accountType: "EXPENSE",
+      parentAccountId: group.id,
+    });
+    const cash = await accountId(ctx.db, "1000");
+
+    await accounting.postJournalEntry({
+      voucherType: "JOURNAL",
+      entryDate: "2026-10-05",
+      narration: "Wages before the period",
+      lines: [
+        { accountId: operators.id, debit: "200.00" },
+        { accountId: cash, credit: "200.00" },
+      ],
+    });
+    await accounting.postJournalEntry({
+      voucherType: "JOURNAL",
+      entryDate: "2026-10-12",
+      narration: "Weekly wages",
+      lines: [
+        { accountId: helpers.id, debit: "300.00" },
+        { accountId: cash, credit: "300.00" },
+      ],
+    });
+    await accounting.postJournalEntry({
+      voucherType: "JOURNAL",
+      entryDate: "2026-10-20",
+      narration: "Wages paid on the group itself",
+      lines: [
+        { accountId: group.id, debit: "50.00" },
+        { accountId: cash, credit: "50.00" },
+      ],
+    });
+    await accounting.postJournalEntry({
+      voucherType: "JOURNAL",
+      entryDate: "2026-10-25",
+      narration: "Wage correction",
+      lines: [
+        { accountId: cash, debit: "100.00" },
+        { accountId: operators.id, credit: "100.00" },
+      ],
+    });
+
+    const report = await reports.accountLedger(group.id, "2026-10-10", "2026-10-31");
+    expect(report.accountCode).toBe("910101");
+    expect(report.level).toBe(3);
+    expect(report.accountCount).toBe(3);
+    // Stored opening 500 plus the 200 posted before the period.
+    expect(report.openingBalance).toBe(700);
+    expect(report.totalDebit).toBe(350);
+    expect(report.totalCredit).toBe(100);
+    expect(report.closingBalance).toBe(950);
+
+    expect(report.entries[0]).toMatchObject({
+      voucherType: "OPENING",
+      date: "2026-10-10",
+      debit: 700,
+      credit: 0,
+      balance: 700,
+    });
+    const line = report.entries.find((entry) => entry.description === "Weekly wages");
+    expect(line?.accountCode).toBe("9101012");
+    expect(line?.debit).toBe(300);
+    expect(line?.balance).toBe(1000);
+    expect(report.entries.at(-1)?.balance).toBe(950);
+
+    // A report with no start date drops the opening into the first row at the
+    // accounts' stored opening balances only.
+    const full = await reports.accountLedger(group.id);
+    expect(full.openingBalance).toBe(500);
+    expect(full.totalDebit).toBe(550);
+    expect(full.totalCredit).toBe(100);
+    expect(full.closingBalance).toBe(950);
   });
 
   it("reports each party's closing balance for the Chart of Accounts", async () => {

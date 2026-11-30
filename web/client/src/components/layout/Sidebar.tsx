@@ -101,6 +101,7 @@ export const NAV_SECTIONS: ReadonlyArray<{ title: string; items: readonly NavEnt
         label: "Reports",
         icon: FileBarChart,
         children: [
+          { id: "report-account-ledger", label: "Account Ledger" },
           { id: "report-party-ledger", label: "Party Ledger" },
           { id: "report-party-ledger-all", label: "All Party Ledgers" },
           { id: "report-payables", label: "Payables" },

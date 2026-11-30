@@ -106,6 +106,23 @@ export interface CustomReportOptions {
   asAt?: string | null;
 }
 
+/**
+ * The order-consumption value the P&L uses for its material cost of sales:
+ * what the production and packing orders dated in the period actually consumed.
+ */
+export interface OrderConsumptionOverride {
+  rawMaterials: number;
+  packingMaterials: number;
+  total: number;
+}
+
+/** Default headings whose book value the order-consumption figure replaces. */
+const MATERIAL_HEADING_IDS = [
+  "cost-of-goods-sold",
+  "raw-materials",
+  "packing-material",
+] as const;
+
 const SETTINGS_GROUP = "REPORTS";
 const SETTING_KEYS: Record<CustomReportKind, string> = {
   PL: "custom_pl_report",
@@ -841,20 +858,40 @@ export class CustomReportService {
       this.companyId,
       kind === "PL" ? { from: options.from, to: options.to } : { to: asAt },
     );
-    return this.buildFromRows(kind, rows, { asAt });
+    return this.buildFromRows(kind, rows, {
+      asAt,
+      from: options.from,
+      to: options.to,
+    });
   }
 
   /** Render from trial-balance rows another report call already fetched. */
   async buildFromRows(
     kind: CustomReportKind,
     rows: readonly TrialBalanceRow[],
-    options: { asAt?: string | null } = {},
+    options: { asAt?: string | null; from?: string | null; to?: string | null } = {},
   ): Promise<CustomReportResult> {
     const template = await this.getTemplate(kind);
     const accounts = await this.accountRows();
-    const report = this.render(kind, template, accounts, rows);
+    // The P&L material cost of sales is the order-consumption value, not the
+    // periodic book COGS. The rest of Cost of Sales (utilities, manufacturing
+    // salaries, repairs) stays on its own headings.
+    const orderConsumption =
+      kind === "PL"
+        ? await new ReportService(this.db, this.companyId).orderConsumption(
+            options.from ?? null,
+            options.to ?? null,
+          )
+        : null;
+    const report = this.render(kind, template, accounts, rows, orderConsumption);
     // The printed face keeps its own (default) template, independent of the notes.
-    const base = this.render(kind, defaultTemplate(kind, accounts), accounts, rows);
+    const base = this.render(
+      kind,
+      defaultTemplate(kind, accounts),
+      accounts,
+      rows,
+      orderConsumption,
+    );
     if (kind === "PL") return { ...report, face: resolvePlFace(base.headings) };
     return {
       ...report,
@@ -987,6 +1024,7 @@ export class CustomReportService {
     headings: readonly CustomHeading[],
     accounts: readonly AccountRow[],
     rows: readonly TrialBalanceRow[],
+    orderConsumption: OrderConsumptionOverride | null = null,
   ): CustomReportResult {
     const allowed = new Set<AccountType>(REPORT_TYPES[kind]);
     if (kind === "PL") allowed.add("EQUITY");
@@ -1129,6 +1167,81 @@ export class CustomReportService {
       headingDebits.set(heading.id, debit);
     }
 
+    // Put the order-consumption value in place of the book COGS / raw / packing
+    // headings. The remaining Cost of Sales headings (utilities, salaries,
+    // repairs …) keep their ledger values, so the subtotal still adds up.
+    let expenseAdjustment = 0;
+    if (orderConsumption && kind === "PL") {
+      const present = MATERIAL_HEADING_IDS.filter((id) => accountResults.has(id));
+      if (present.length > 0) {
+        let bookMaterial = new Decimal(0);
+        for (const id of present) {
+          bookMaterial = bookMaterial.plus(accountResults.get(id)?.value ?? 0);
+        }
+        let remaining = new Decimal(orderConsumption.total);
+        const setMaterial = (
+          id: string,
+          value: Decimal,
+          label: string,
+        ): void => {
+          const result = accountResults.get(id);
+          if (!result) return;
+          const amount = toStorage(value);
+          const rows: CustomReportRow[] =
+            amount === 0
+              ? []
+              : [
+                  {
+                    accountId: 0,
+                    code: "",
+                    name: label,
+                    depth: 0,
+                    value: amount,
+                    side: sideOf(value),
+                    selected: false,
+                    isHeader: false,
+                  },
+                ];
+          accountResults.set(id, {
+            ...result,
+            value: amount,
+            side: sideOf(value),
+            rows,
+          });
+          headingDebits.set(id, value);
+        };
+
+        const rawHeading = accountResults.has("raw-materials")
+          ? "raw-materials"
+          : null;
+        const packingHeading = accountResults.has("packing-material")
+          ? "packing-material"
+          : null;
+        if (rawHeading) {
+          const raw = new Decimal(orderConsumption.rawMaterials);
+          setMaterial(rawHeading, raw, "Raw materials consumed (orders)");
+          remaining = remaining.minus(raw);
+        }
+        if (packingHeading) {
+          const packing = new Decimal(orderConsumption.packingMaterials);
+          setMaterial(packingHeading, packing, "Packing materials consumed (orders)");
+          remaining = remaining.minus(packing);
+        }
+        // A template without the split headings carries the whole value on COGS,
+        // and any part not split stays there (or on the first material heading).
+        if (accountResults.has("cost-of-goods-sold")) {
+          setMaterial("cost-of-goods-sold", remaining, "Materials consumed (orders)");
+        } else if (!remaining.isZero()) {
+          const fallback = present[0]!;
+          const current = new Decimal(accountResults.get(fallback)?.value ?? 0);
+          setMaterial(fallback, current.plus(remaining), "Materials consumed (orders)");
+        }
+        expenseAdjustment = toStorage(
+          new Decimal(orderConsumption.total).minus(bookMaterial),
+        );
+      }
+    }
+
     // Account headings are all known now, so subtotals can read them (and any
     // earlier subtotal) in one pass while still allowing forward account refs.
     const subtotalValues = new Map<string, number>();
@@ -1209,7 +1322,7 @@ export class CustomReportService {
         side: sideOf(unassignedDebit),
         rows: unassignedRows,
       },
-      ...this.footer(kind, rows, netProfit),
+      ...this.footer(kind, rows, netProfit, expenseAdjustment),
     };
   }
 
@@ -1218,6 +1331,7 @@ export class CustomReportService {
     kind: CustomReportKind,
     rows: readonly TrialBalanceRow[],
     netProfit: Decimal,
+    expenseAdjustment = 0,
   ): { footer: Array<{ label: string; value: number; side: "Dr" | "Cr" | "" }>; balanced: boolean | null } {
     if (kind === "PL") {
       let revenue = new Decimal(0);
@@ -1229,6 +1343,10 @@ export class CustomReportService {
           expenses = expenses.plus(row.debit).minus(row.credit);
         }
       }
+      // The report values the material part at order consumption, so its own
+      // totals move by the same difference rather than showing the book figure.
+      expenses = expenses.plus(expenseAdjustment);
+      netProfit = revenue.minus(expenses);
       return {
         footer: [
           { label: "Revenue", value: toStorage(revenue), side: sideOf(revenue.negated()) },

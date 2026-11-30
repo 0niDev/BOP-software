@@ -35,6 +35,7 @@ export type ReportKind =
   | "balance-sheet"
   | "cash-book"
   | "party-ledger"
+  | "account-ledger"
   | "all";
 
 export interface XlsxRequest extends DateRangeOptions {
@@ -43,6 +44,8 @@ export interface XlsxRequest extends DateRangeOptions {
   asAt?: string | null;
   /** Required for `party-ledger`. */
   partyId?: number;
+  /** Required for `account-ledger`. */
+  accountId?: number;
 }
 
 export interface XlsxFile {
@@ -515,6 +518,8 @@ export class ReportXlsx {
         return this.cashBook(request);
       case "party-ledger":
         return this.partyLedger(request);
+      case "account-ledger":
+        return this.accountLedger(request);
       case "all":
         return this.all(request);
       default:
@@ -736,6 +741,54 @@ export class ReportXlsx {
       fileName: `party-ledger_${party.code ?? request.partyId}_${periodSlug(request.from, request.to)}.xlsx`,
       buffer: await this.write([
         await this.partyLedgerSheet(request.partyId, party.name, party.code, request),
+      ]),
+    };
+  }
+
+  /**
+   * One chart account's working: its own posted lines and every sub-account's,
+   * with the opening row and closing balance — the printed form of the
+   * on-screen Account Ledger.
+   */
+  async accountLedger(request: XlsxRequest): Promise<XlsxFile> {
+    if (request.accountId === undefined) {
+      throw new ValidationError("accountId is required for the account ledger.");
+    }
+    const report = await this.reports.accountLedger(
+      request.accountId,
+      request.from ?? null,
+      request.to ?? null,
+    );
+    const scope = `level ${report.level} · ${report.accountCount} account${report.accountCount === 1 ? "" : "s"}`;
+    return {
+      fileName: `account-ledger_${report.accountCode}_${periodSlug(request.from, request.to)}.xlsx`,
+      buffer: await this.write([
+        {
+          data: [
+            ...heading(
+              `Account Ledger — ${report.accountName} (${report.accountCode})`,
+              `${periodLabel(request.from, request.to)} · ${scope}`,
+            ),
+            ledgerHeaderRow(),
+            ...ledgerRows(report.entries),
+            [],
+            [
+              text("Period totals", TOTAL),
+              null,
+              null,
+              null,
+              null,
+              money(report.totalDebit, TOTAL),
+              money(report.totalCredit, TOTAL),
+              money(report.closingBalance, TOTAL),
+              sideCell(report.closingBalance, TOTAL),
+            ],
+          ],
+          sheet: "Account Ledger",
+          columns: LEDGER_COLUMNS,
+          stickyRowsCount: 6,
+          orientation: "landscape",
+        },
       ]),
     };
   }

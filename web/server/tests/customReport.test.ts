@@ -11,6 +11,7 @@ import {
 import { ReportService } from "../src/services/reportService.js";
 import { ReportXlsx } from "../src/services/reportXlsx.js";
 import { SalesInvoiceService } from "../src/services/salesInvoiceService.js";
+import { insertRow } from "../src/repositories/base.js";
 import { accountId, freshDb, type TestContext } from "./helpers/db.js";
 
 let ctx: TestContext;
@@ -238,7 +239,9 @@ describe("CustomReportService", () => {
       "bank-charges": 30,
       interest: 90,
       "financial-charges": 120,
-      "packing-material": 300,
+      // The material headings now carry the manufacturing orders' consumption
+      // value; this test has no orders, so the book posting is not used.
+      "packing-material": 0,
       "misc-cost": 50,
     });
     expect(result.unassigned.value).toBe(0);
@@ -361,21 +364,22 @@ describe("CustomReportService", () => {
     );
     expect(values).toMatchObject({
       "sales-net": 1000,
-      "cost-of-sales": 300,
-      "gross-profit": 700,
+      // The book COGS account is replaced by order consumption (no orders here).
+      "cost-of-sales": 0,
+      "gross-profit": 1000,
       "administrative-expenses": 100,
       "selling-distribution": 50,
       "operating-expenses": 150,
-      "operating-profit": 550,
+      "operating-profit": 850,
       "other-income": 40,
       "financial-charges": 20,
       others: 10,
-      "profit-before-tax": 560,
+      "profit-before-tax": 860,
       "taxation-current": 30,
-      "profit-after-tax": 530,
+      "profit-after-tax": 830,
       "prior-year-adjustment": 0,
       "accumulated-profit-bf": 260,
-      "profit-cf": 790,
+      "profit-cf": 1090,
     });
     const bf = result.headings.find((heading) => heading.id === "accumulated-profit-bf");
     expect(bf?.rows.map((row) => [row.name, row.value])).toEqual([
@@ -383,6 +387,117 @@ describe("CustomReportService", () => {
       ["Retained Earnings", 200],
     ]);
     expect(result.unassigned.value).toBe(0);
+  });
+
+  it("values the P&L material cost of sales from manufacturing order consumption", async () => {
+    const cash = await accountId(ctx.db, "1000");
+    const revenue = await accountId(ctx.db, "4000");
+    const waste = (
+      await accountService.create({
+        accountCode: "514",
+        accountName: "Waste",
+        accountType: "EXPENSE",
+      })
+    ).id;
+    const post = (accountIdValue: number, debit: number, credit: number) =>
+      accounting.createManualJournal({
+        entryDate: "2026-11-10",
+        narration: "order consumption P&L test",
+        lines: [
+          { accountId: accountIdValue, debit, credit },
+          { accountId: cash, debit: credit, credit: debit },
+        ],
+      });
+    await post(revenue, 0, 750);
+    // A non-material cost of sales line stays on its ledger value.
+    await post(waste, 50, 0);
+
+    const rawItemId = await insertRow(ctx.db, "items", {
+      company_id: 1,
+      item_code: "RAW-ORD-1",
+      item_name: "Order raw material",
+      unit: "KG",
+      item_type: "RAW_MATERIAL",
+      purchase_price: 0,
+      selling_price: 0,
+      is_active: 1,
+    });
+    const packingItemId = await insertRow(ctx.db, "items", {
+      company_id: 1,
+      item_code: "PACK-ORD-1",
+      item_name: "Order packing material",
+      unit: "PCS",
+      item_type: "PACKING_MATERIAL",
+      purchase_price: 0,
+      selling_price: 0,
+      is_active: 1,
+    });
+    const bomId = await insertRow(ctx.db, "bill_of_materials", {
+      company_id: 1,
+      finished_item_id: rawItemId,
+      bom_name: "Order consumption BOM",
+      output_quantity: 1,
+      phase: "FORMULATION",
+      is_active: 1,
+    });
+    const consume = async (
+      kind: "production" | "packing",
+      itemId: number,
+      quantity: number,
+      unitCost: number,
+      orderNumber: string,
+    ): Promise<void> => {
+      const batchId = await insertRow(ctx.db, "stock_batches", {
+        item_id: itemId,
+        warehouse_id: 1,
+        batch_number: `OB-${orderNumber}`,
+        purchase_price: unitCost,
+        quantity_in_stock: 0,
+        is_active: 1,
+      });
+      const orderId = await insertRow(
+        ctx.db,
+        kind === "production" ? "production_orders" : "packing_orders",
+        {
+          company_id: 1,
+          warehouse_id: 1,
+          order_number: orderNumber,
+          bom_id: bomId,
+          planned_quantity: 1,
+          manufacturing_date: "2026-11-08",
+          status: "COMPLETED",
+        },
+      );
+      await insertRow(
+        ctx.db,
+        kind === "production" ? "production_consumption" : "packing_consumption",
+        {
+          [kind === "production" ? "production_order_id" : "packing_order_id"]: orderId,
+          component_item_id: itemId,
+          batch_id: batchId,
+          quantity_consumed: quantity,
+          unit_cost: unitCost,
+        },
+      );
+    };
+    await consume("production", rawItemId, 400, 1, "PO-ORD-1");
+    await consume("packing", packingItemId, 100, 1, "PCO-ORD-1");
+
+    const result = await custom.build("PL", { from: "2026-11-01", to: "2026-11-30" });
+    const values = Object.fromEntries(
+      result.headings.map((heading) => [heading.id, heading.value]),
+    );
+    expect(values).toMatchObject({
+      "sales-net": 750,
+      "cost-of-goods-sold": 0,
+      "raw-materials": 400,
+      "packing-material": 100,
+      "waste": 50,
+      "cost-of-sales": 550,
+      "gross-profit": 200,
+    });
+    // The printed face reports the same material value as the notes.
+    expect(result.face?.find((line) => line.headingId === "cost-of-sales")?.value).toBe(550);
   });
 
   it("counts a picked parent and its sub-accounts once", async () => {
