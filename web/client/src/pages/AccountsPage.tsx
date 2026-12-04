@@ -4,7 +4,7 @@ import NumberInput from "../components/NumberInput";
 import SearchableSelect from "../components/SearchableSelect";
 import FilterBox, { matchesQuery } from "../components/FilterBox";
 import { saveBlob } from "../lib/download";
-import { moneySide, sideOf } from "../lib/format";
+import { moneySide, sideOf, type Side } from "../lib/format";
 import { usePageVisible } from "../lib/pageVisibility";
 import type { Account, AccountType, PartyBalance } from "../types";
 
@@ -27,7 +27,9 @@ interface Draft {
   accountName: string;
   accountType: AccountType;
   parentAccountId: number | null;
-  openingBalance: number;
+  /** Magnitude only — the Dr/Cr choice below decides the stored sign. */
+  openingAmount: number;
+  openingSide: Side;
   accountSubtype: string;
   isActive: boolean;
 }
@@ -37,7 +39,8 @@ const EMPTY_DRAFT: Draft = {
   accountName: "",
   accountType: "ASSET",
   parentAccountId: null,
-  openingBalance: 0,
+  openingAmount: 0,
+  openingSide: "Dr",
   accountSubtype: "",
   isActive: true,
 };
@@ -46,11 +49,16 @@ function message(err: unknown, fallback: string): string {
   return err instanceof ApiError ? err.message : fallback;
 }
 
+/** Normal side of an account type: assets/expenses are debit, the rest credit. */
+function normalSide(type: AccountType): Side {
+  return type === "ASSET" || type === "EXPENSE" ? "Dr" : "Cr";
+}
+
 /**
  * A stored opening balance is in the account's own normal sign (a liability's
  * credit is positive), so the side comes from the account type, not the sign.
  */
-function openingSide(account: Account): "Dr" | "Cr" | "" {
+function openingSide(account: Account): Side | "" {
   const debitPositive =
     account.account_type === "ASSET" || account.account_type === "EXPENSE"
       ? account.opening_balance
@@ -168,7 +176,8 @@ export default function AccountsPage() {
       accountName: account.account_name,
       accountType: account.account_type,
       parentAccountId: account.parent_account_id,
-      openingBalance: account.opening_balance,
+      openingAmount: Math.abs(account.opening_balance),
+      openingSide: openingSide(account) || normalSide(account.account_type),
       accountSubtype: account.account_subtype ?? "",
       isActive: account.is_active === 1,
     });
@@ -194,7 +203,10 @@ export default function AccountsPage() {
     try {
       await api.updateAccount(editing.id, {
         accountName: draft.accountName.trim(),
-        openingBalance: draft.openingBalance,
+        openingBalance:
+          draft.openingSide === normalSide(draft.accountType)
+            ? Math.abs(draft.openingAmount)
+            : -Math.abs(draft.openingAmount),
         parentAccountId: draft.parentAccountId,
         isActive: draft.isActive,
       });
@@ -507,12 +519,23 @@ export default function AccountsPage() {
         </div>
         <div>
           <label>Opening balance</label>
-          <NumberInput
-            step="0.01"
-            value={draft.openingBalance}
-            onChange={(e) => set("openingBalance", Number(e.target.value))}
-            style={{ width: 130 }}
-          />
+          <div style={{ display: "flex", gap: 6 }}>
+            <NumberInput
+              step="0.01"
+              value={draft.openingAmount}
+              onChange={(e) => set("openingAmount", Number(e.target.value))}
+              style={{ width: 110 }}
+            />
+            <SearchableSelect
+              value={draft.openingSide}
+              onChange={(next) => set("openingSide", next as Side)}
+              placeholder="Side"
+              options={[
+                { value: "Dr", label: "Dr" },
+                { value: "Cr", label: "Cr" },
+              ]}
+            />
+          </div>
         </div>
         <div>
           <label>Status</label>
@@ -535,8 +558,9 @@ export default function AccountsPage() {
         </button>
       </div>
       <p style={{ opacity: 0.7, fontSize: 12 }}>
-        A non-zero opening balance is stored on the account and counts toward its balance.
-        Nothing is taken from another account, so enter the matching side yourself if needed.
+        A non-zero opening balance is stored on the account and counts toward its balance. Pick
+        Dr or Cr to place it on either side; nothing is taken from another account, so enter
+        the matching side yourself if needed.
       </p>
     </>
   );
