@@ -646,4 +646,42 @@ describe("ReportService", () => {
     expect(all.count).toBe(2);
     expect(all.total).toBe(4400);
   });
+
+  it("splits cost of goods sold by source and lists supplier payments", async () => {
+    await seedActivity();
+    await payments.paySupplier({
+      supplierId: ctx.ids.supplierId,
+      amount: 400,
+      paymentDate: "2026-10-07",
+      paymentMethod: "CASH",
+    });
+
+    const report = await reports.expenseReport("2026-10-01", "2026-10-31");
+
+    // COGS is no longer one lump: its parts add back up to the account.
+    const tb = await reports.trialBalance({ from: "2026-10-01", to: "2026-10-31" });
+    const cogs = tb.rows.find((row) => row.accountCode === "5000")!;
+    const cogsRows = report.rows.filter((row) => row.kind === "COGS");
+    expect(cogsRows.length).toBeGreaterThan(0);
+    expect(cogsRows.every((row) => row.accountId === cogs.accountId)).toBe(true);
+    expect(cogsRows.reduce((sum, row) => sum + row.amount, 0)).toBeCloseTo(
+      cogs.debit - cogs.credit,
+      2,
+    );
+    expect(report.rows.some((row) => row.kind === "ACCOUNT" && row.accountId === cogs.accountId)).toBe(
+      false,
+    );
+
+    // The payment is its own line, landed in October, and in the total.
+    const paymentRow = report.rows.find((row) => row.kind === "SUPPLIER_PAYMENT")!;
+    expect(paymentRow.name).toBe("Demo Supplier");
+    expect(paymentRow.amount).toBe(400);
+    expect(paymentRow.monthly[9]).toBe(400);
+    expect(report.supplierPayments).toBe(400);
+    expect(report.total).toBeCloseTo(
+      report.rows.filter((row) => row.kind !== "SUPPLIER_PAYMENT").reduce((s, row) => s + row.amount, 0) + 400,
+      2,
+    );
+    expect(report.monthTotals[9]).toBeCloseTo(report.total, 2);
+  });
 });

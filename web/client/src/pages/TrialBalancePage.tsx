@@ -1889,37 +1889,63 @@ export default function TrialBalancePage({ section = "reports" }: { section?: Re
         </div>
         <p style={{ opacity: 0.7, fontSize: 12, marginBottom: 12 }}>
           Every expense account with movement in the period, at the same display codes and
-          figures as the trial balance's Expenses section. Leave the dates empty for all posted
-          entries.
+          figures as the trial balance's Expenses section, spread across the months of the
+          report year ({expenseReport ? expenseReport.year : new Date().getFullYear()}).
+          Cost of Goods Sold is split by cost source, and every payment to a supplier is
+          listed on its own line. Leave the dates empty for all posted entries.
         </p>
         {expenseLoaded && expenseReport && (
           <table>
             <thead>
               <tr>
-                <th>Code</th>
-                <th>Expense level</th>
-                <th className="num">Amount</th>
+                <th>(ID) Account Name</th>
+                {expenseReport.months.map((month) => (
+                  <th key={month} className="num">
+                    {month}
+                  </th>
+                ))}
+                <th className="num">Total</th>
               </tr>
             </thead>
             <tbody>
               {expenseReport.rows.length === 0 && (
                 <tr>
-                  <td colSpan={3} style={{ opacity: 0.7 }}>
+                  <td colSpan={expenseReport.months.length + 2} style={{ opacity: 0.7 }}>
                     No expense movement in this period.
                   </td>
                 </tr>
               )}
               {expenseReport.rows.map((row) => (
-                <tr key={row.accountId}>
-                  <td>{row.code}</td>
-                  <td style={{ paddingLeft: 8 }}>{row.name}</td>
+                <tr key={row.key}>
+                  <td>
+                    {row.kind === "SUPPLIER_PAYMENT"
+                      ? `Payment ${row.code} — ${row.name}`
+                      : `(${row.code}) ${row.name}`}
+                  </td>
+                  {row.monthly.map((value, index) => (
+                    <td key={index} className="num">
+                      {amount(value)}
+                    </td>
+                  ))}
                   <td className="num">{money(row.amount)}</td>
                 </tr>
               ))}
               <tr className="total">
-                <td colSpan={2}>Total Expenses</td>
+                <td>Total Expenses</td>
+                {expenseReport.monthTotals.map((value, index) => (
+                  <td key={index} className="num">
+                    {amount(value)}
+                  </td>
+                ))}
                 <td className="num">{money(expenseReport.total)}</td>
               </tr>
+              {expenseReport.supplierPayments !== 0 && (
+                <tr>
+                  <td colSpan={expenseReport.months.length + 2} style={{ opacity: 0.7, fontSize: 12 }}>
+                    Including {money(expenseReport.supplierPayments)} paid to suppliers.
+                  </td>
+                </tr>
+              )}
             </tbody>
           </table>
         )}

@@ -216,9 +216,33 @@ export interface CustomerRecoveryResult {
   receiptCount: number;
 }
 
-/** One expense account in the expense report: what the level spent in the period. */
+/** Month names of the expense report's monthly columns, January first. */
+export const EXPENSE_REPORT_MONTHS = [
+  "January",
+  "February",
+  "March",
+  "April",
+  "May",
+  "June",
+  "July",
+  "August",
+  "September",
+  "October",
+  "November",
+  "December",
+] as const;
+
+/** Where an expense-report row comes from. */
+export type ExpenseReportRowKind = "ACCOUNT" | "COGS" | "SUPPLIER_PAYMENT";
+
+/** One line of the expense report: a ledger account, a COGS component or a supplier payment. */
 export interface ExpenseReportRow {
+  /** Unique row id: the account, the COGS source, or the payment voucher. */
+  key: string;
+  /** Chart account behind the row; 0 for the COGS and payment rows. */
   accountId: number;
+  /** What the row is. */
+  kind: ExpenseReportRowKind;
   /** Hierarchical display code the trial balance prints, e.g. 528 / 5231 / 52a12. */
   code: string;
   /** Stored chart-of-accounts code, kept for reference and exports. */
@@ -228,6 +252,12 @@ export interface ExpenseReportRow {
   level: number;
   /** Net period movement (debit − credit), the amount the level spent. */
   amount: number;
+  /**
+   * The period movement broken into the report year's calendar months,
+   * January first. Months outside the requested dates stay zero, so the
+   * columns always add up to `amount` for a period inside one year.
+   */
+  monthly: number[];
   debit: number;
   credit: number;
 }
@@ -236,11 +266,19 @@ export interface ExpenseReportRow {
 export interface ExpenseReportResult {
   from: string | null;
   to: string | null;
+  /** Calendar year the monthly columns belong to. */
+  year: number;
+  /** Column headings: January … December. */
+  months: readonly string[];
   rows: ExpenseReportRow[];
-  /** Sum of every listed level (debit − credit). */
+  /** Sum of every listed line (debit − credit), supplier payments included. */
   total: number;
-  /** Accounts that spent money in the period. */
+  /** Each month's total across every listed line, January first. */
+  monthTotals: number[];
+  /** Lines that spent money in the period. */
   count: number;
+  /** How much of `total` is cash paid to suppliers inside the period. */
+  supplierPayments: number;
 }
 
 /** One posted line of a chart account's sub-ledger, with the account it hit. */
@@ -1818,12 +1856,25 @@ export class ReportService {
    * display codes included), so the report always ties back to the TB's
    * Expenses section. Zero-movement accounts are left out, matching the
    * printed report; the total is the sum of what is listed.
+   *
+   * Cost of Goods Sold is not printed as one lump: it is broken out by where
+   * the cost came from (finished goods sold, materials consumed, an inventory
+   * rebuild, anything else), so the reader can see what the sales actually
+   * cost. Every cash payment to a supplier in the period is listed too, one
+   * line per payment, and counts in the total.
+   *
+   * Each row also carries its period movement split into the twelve calendar
+   * months of the report year — the monthly columns of the printed expense
+   * chart. The year is the period's own year; with no dates it is the year of
+   * the latest posted entry, so a report of everything still prints columns.
    */
   async expenseReport(from?: string, to?: string): Promise<ExpenseReportResult> {
     const tbRows = await this.accounting.getTrialBalance(this.companyId, {
       from: from ?? null,
       to: to ?? null,
     });
+    const year = await this.expenseReportYear(from, to);
+    const monthlyByAccount = await this.expenseMonthlyMovement(year, from, to);
 
     const depthById = new Map<number, number>();
     const byId = new Map(tbRows.map((row) => [row.accountId, row]));
@@ -1843,29 +1894,263 @@ export class ReportService {
       return depth;
     };
 
-    const rows: ExpenseReportRow[] = tbRows
-      .filter((row) => row.accountType === "EXPENSE")
-      .map((row) => ({
-        accountId: row.accountId,
+    const accountRows: ExpenseReportRow[] = [];
+    for (const row of tbRows) {
+      if (row.accountType !== "EXPENSE") continue;
+      const monthly = monthlyByAccount.get(row.accountId) ?? new Array(12).fill(0);
+      const amount = toStorage(new Decimal(row.debit).minus(row.credit));
+      // An account can close the period at zero and still have spent money in
+      // a month (a refund wiped it out), so either stale is reason to list it.
+      if (amount === 0 && !monthly.some((value: number) => value !== 0)) continue;
+
+      const base = {
         code: row.displayCode || row.accountCode,
         accountCode: row.accountCode,
-        name: row.accountName,
         level: depthOf(row.accountId),
-        amount: toStorage(new Decimal(row.debit).minus(row.credit)),
         debit: row.debit,
         credit: row.credit,
-      }))
-      .filter((row) => row.amount !== 0)
-      .sort((a, b) => compareAccountCode(a.code, b.code));
+      };
+      if (row.accountCode === SystemAccountCodes.COST_OF_GOODS_SOLD) {
+        accountRows.push(...(await this.cogsBreakdown(row, base, year, from, to)));
+        continue;
+      }
+      accountRows.push({
+        key: `account-${row.accountId}`,
+        accountId: row.accountId,
+        kind: "ACCOUNT",
+        name: row.accountName,
+        amount,
+        monthly,
+        ...base,
+      });
+    }
+    accountRows.sort((a, b) => compareAccountCode(a.code, b.code));
+
+    const payments = await this.supplierPaymentRows(year, from, to);
+    const rows = [...accountRows, ...payments];
 
     const total = rows.reduce((sum, row) => sum.plus(row.amount), new Decimal(0));
+    const monthTotals = EXPENSE_REPORT_MONTHS.map((_, index) =>
+      toStorage(rows.reduce((sum, row) => sum + (row.monthly[index] ?? 0), 0)),
+    );
     return {
       from: from ?? null,
       to: to ?? null,
+      year,
+      months: EXPENSE_REPORT_MONTHS,
       rows,
       total: toStorage(total),
+      monthTotals,
       count: rows.length,
+      supplierPayments: toStorage(
+        payments.reduce((sum, row) => sum.plus(row.amount), new Decimal(0)),
+      ),
     };
+  }
+
+  /** The COGS sources, in the order the report prints them. */
+  private static readonly COGS_SOURCES: Array<{ source: string; label: string; test: RegExp }> = [
+    { source: "FINISHED_GOODS", label: "Finished goods", test: /FINISHED_GOOD/i },
+    {
+      source: "MATERIALS_CONSUMED",
+      label: "Materials consumed",
+      test: /materials consumed|october cogs/i,
+    },
+    { source: "INVENTORY_REBUILD", label: "Inventory rebuild", test: /rebuild/i },
+  ];
+
+  /**
+   * The Cost of Goods Sold account, split by the source of each posted line:
+   * the finished-goods cost booked with a sale (and its returns), the periodic
+   * materials-consumption entries, the inventory rebuild, and whatever is left.
+   * The components add back up to the account's own period movement.
+   */
+  private async cogsBreakdown(
+    account: TrialBalanceRow,
+    base: { code: string; accountCode: string; level: number; debit: number; credit: number },
+    year: number,
+    from?: string | null,
+    to?: string | null,
+  ): Promise<ExpenseReportRow[]> {
+    const lines = await this.db.all<{
+      source_table: string | null;
+      description: string | null;
+      entry_year: string;
+      month: number;
+      debit: number;
+      credit: number;
+    }>(
+      `SELECT je.source_table, jel.description,
+              strftime('%Y', je.entry_date) AS entry_year,
+              CAST(strftime('%m', je.entry_date) AS INTEGER) - 1 AS month,
+              ROUND(SUM(jel.debit), 2) AS debit,
+              ROUND(SUM(jel.credit), 2) AS credit
+         FROM journal_entry_lines jel
+         JOIN journal_entries je ON je.id = jel.journal_entry_id
+        WHERE jel.account_id = ? AND je.company_id = ? AND je.is_posted = 1
+          AND (? IS NULL OR date(je.entry_date) >= date(?))
+          AND (? IS NULL OR date(je.entry_date) <= date(?))
+        GROUP BY je.source_table, jel.description, entry_year, month`,
+      [account.accountId, this.companyId, from ?? null, from ?? null, to ?? null, to ?? null],
+    );
+
+    const buckets = new Map<
+      string,
+      { label: string; amount: number; debit: number; credit: number; monthly: number[] }
+    >();
+    for (const line of lines) {
+      const text = `${line.source_table ?? ""} ${line.description ?? ""}`;
+      const source =
+        ReportService.COGS_SOURCES.find((candidate) => candidate.test.test(text)) ?? {
+          source: "OTHER",
+          label: "Other",
+          test: /$^/,
+        };
+      const found = buckets.get(source.source) ?? {
+        label: `${account.accountName} — ${source.label}`,
+        amount: 0,
+        debit: 0,
+        credit: 0,
+        monthly: new Array(12).fill(0),
+      };
+      const debit = Number(line.debit ?? 0);
+      const credit = Number(line.credit ?? 0);
+      found.amount = toStorage(round2(found.amount + debit - credit));
+      found.debit = toStorage(round2(found.debit + debit));
+      found.credit = toStorage(round2(found.credit + credit));
+      const index = Number(line.month);
+      if (String(line.entry_year) === String(year) && index >= 0 && index <= 11) {
+        found.monthly[index] = toStorage(round2((found.monthly[index] ?? 0) + debit - credit));
+      }
+      buckets.set(source.source, found);
+    }
+
+    const order = [...ReportService.COGS_SOURCES.map((source) => source.source), "OTHER"];
+    return [...buckets.entries()]
+      .sort(([a], [b]) => order.indexOf(a) - order.indexOf(b))
+      .filter(([, value]) => value.amount !== 0 || value.monthly.some((amount) => amount !== 0))
+      .map(([source, value]) => ({
+        key: `cogs-${source}`,
+        accountId: account.accountId,
+        kind: "COGS",
+        code: base.code,
+        accountCode: base.accountCode,
+        name: value.label,
+        level: base.level,
+        amount: value.amount,
+        monthly: value.monthly,
+        debit: value.debit,
+        credit: value.credit,
+      }));
+  }
+
+  /**
+   * Cash paid to suppliers in the period, one row per payment: the voucher as
+   * the code, the supplier as the name, the amount spent as the figure.
+   * Payments settle a payable, so they are listed beside the expense accounts
+   * — and, as the printed expense chart does, counted in its total.
+   */
+  private async supplierPaymentRows(
+    year: number,
+    from?: string | null,
+    to?: string | null,
+  ): Promise<ExpenseReportRow[]> {
+    const payments = await this.db.all<{
+      id: number;
+      voucher_number: string;
+      payment_date: string;
+      payment_method: string;
+      amount: number;
+      supplier_name: string;
+    }>(
+      `SELECT pay.id, pay.voucher_number, pay.payment_date, pay.payment_method,
+              pay.amount, p.name AS supplier_name
+         FROM payments pay
+         JOIN parties p ON p.id = pay.party_id
+        WHERE pay.company_id = ? AND p.party_type IN ('SUPPLIER', 'BOTH')
+          AND (? IS NULL OR date(pay.payment_date) >= date(?))
+          AND (? IS NULL OR date(pay.payment_date) <= date(?))
+        ORDER BY pay.payment_date, pay.voucher_number`,
+      [this.companyId, from ?? null, from ?? null, to ?? null, to ?? null],
+    );
+
+    return payments.map((payment) => {
+      const monthly = new Array(12).fill(0);
+      const date = String(payment.payment_date ?? "");
+      const index = Number(date.slice(5, 7)) - 1;
+      if (date.slice(0, 4) === String(year) && index >= 0 && index <= 11) {
+        monthly[index] = toStorage(round2(Number(payment.amount ?? 0)));
+      }
+      const amount = toStorage(round2(Number(payment.amount ?? 0)));
+      return {
+        key: `payment-${payment.id}`,
+        accountId: 0,
+        kind: "SUPPLIER_PAYMENT" as const,
+        code: String(payment.voucher_number ?? ""),
+        accountCode: "",
+        name: String(payment.supplier_name ?? ""),
+        level: 0,
+        amount,
+        monthly,
+        debit: amount,
+        credit: 0,
+      };
+    });
+  }
+
+  /**
+   * The calendar year the expense chart's columns belong to: the period's own
+   * year, else the year of the latest posted entry, else today. Reading the
+   * latest entry (rather than the clock) keeps a no-date report stable.
+   */
+  private async expenseReportYear(from?: string | null, to?: string | null): Promise<number> {
+    const reference = to || from;
+    if (reference) {
+      const parsed = Number(reference.slice(0, 4));
+      if (Number.isInteger(parsed) && parsed > 0) return parsed;
+    }
+    const row = await this.db.get<{ latest: string | null }>(
+      `SELECT MAX(entry_date) AS latest
+         FROM journal_entries
+        WHERE company_id = ? AND is_posted = 1`,
+      [this.companyId],
+    );
+    const latest = row?.latest ? Number(String(row.latest).slice(0, 4)) : NaN;
+    return Number.isInteger(latest) && latest > 0 ? latest : new Date().getFullYear();
+  }
+
+  /**
+   * Every account's posted period movement inside each month of `year`, as
+   * debit − credit. Same ``is_posted`` / date rules as the trial balance, so a
+   * month column is just that slice of the row's `debit`/`credit`.
+   */
+  private async expenseMonthlyMovement(
+    year: number,
+    from?: string | null,
+    to?: string | null,
+  ): Promise<Map<number, number[]>> {
+    const rows = await this.db.all<{ account_id: number; month: number; amount: number }>(
+      `SELECT jel.account_id,
+              CAST(strftime('%m', je.entry_date) AS INTEGER) - 1 AS month,
+              ROUND(SUM(jel.debit - jel.credit), 2) AS amount
+         FROM journal_entry_lines jel
+         JOIN journal_entries je ON je.id = jel.journal_entry_id
+        WHERE je.company_id = ? AND je.is_posted = 1
+          AND strftime('%Y', je.entry_date) = ?
+          AND (? IS NULL OR date(je.entry_date) >= date(?))
+          AND (? IS NULL OR date(je.entry_date) <= date(?))
+        GROUP BY jel.account_id, month`,
+      [this.companyId, String(year), from ?? null, from ?? null, to ?? null, to ?? null],
+    );
+    const monthly = new Map<number, number[]>();
+    for (const row of rows) {
+      const buckets = monthly.get(row.account_id) ?? new Array(12).fill(0);
+      const index = Number(row.month);
+      if (index < 0 || index > 11) continue;
+      buckets[index] = toStorage(round2(buckets[index] + Number(row.amount ?? 0)));
+      monthly.set(row.account_id, buckets);
+    }
+    return monthly;
   }
 
   private withRunningBalance(

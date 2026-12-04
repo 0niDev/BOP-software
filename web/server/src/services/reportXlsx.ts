@@ -1167,8 +1167,9 @@ export class ReportXlsx {
 
   /**
    * Expenses for a period: one line per expense account, at the same figures
-   * and display codes the trial balance's Expenses section prints, then the
-   * total. The on-screen Expense Report renders the same call.
+   * and display codes the trial balance's Expenses section prints, spread over
+   * the twelve months of the report year (the printed monthly expense chart),
+   * then the totals. The on-screen Expense Report renders the same call.
    */
   async expenseReport(options: DateRangeOptions): Promise<XlsxFile> {
     const report = await this.reports.expenseReport(
@@ -1177,20 +1178,44 @@ export class ReportXlsx {
     );
     const data: SheetData = [
       ...heading(`Expenses (${report.count})`, periodLabel(options.from, options.to)),
-      [text("Code", HEADER), text("Expense level", HEADER), text("Amount", HEADER)],
+      [
+        text("(ID) Account Name", HEADER),
+        ...report.months.map((month) => text(month, HEADER)),
+        text("Total", HEADER),
+      ],
     ];
     for (const row of report.rows) {
-      data.push([text(row.code), text(row.name), money(row.amount)]);
+      data.push([
+        text(
+          row.kind === "SUPPLIER_PAYMENT"
+            ? `Payment ${row.code} — ${row.name}`
+            : `(${row.code}) ${row.name}`,
+        ),
+        ...row.monthly.map((value) => (value === 0 ? null : money(value))),
+        money(row.amount),
+      ]);
     }
-    data.push([], [text("Total Expenses", TOTAL), null, money(report.total, TOTAL)]);
+    data.push(
+      [],
+      [
+        text("Total Expenses", TOTAL),
+        ...report.monthTotals.map((value) => (value === 0 ? null : money(value, TOTAL))),
+        money(report.total, TOTAL),
+      ],
+    );
     return {
       fileName: `expenses_${periodSlug(options.from, options.to)}.xlsx`,
       buffer: await this.write([
         {
           data,
           sheet: "Expenses",
-          columns: [{ width: 12 }, { width: 48 }, { width: 18 }],
+          columns: [
+            { width: 44 },
+            ...report.months.map(() => ({ width: 14 })),
+            { width: 18 },
+          ],
           stickyRowsCount: 6,
+          orientation: "landscape",
         },
       ]),
     };

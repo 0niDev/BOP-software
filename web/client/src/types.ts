@@ -665,8 +665,15 @@ export interface CustomerRecoveryResult {
   receiptCount: number;
 }
 
+/** What an expense-report line is: a ledger account, a COGS component or a supplier payment. */
+export type ExpenseReportRowKind = "ACCOUNT" | "COGS" | "SUPPLIER_PAYMENT";
+
 export interface ExpenseReportRow {
+  /** Unique row id: the account, the COGS source, or the payment voucher. */
+  key: string;
+  /** Chart account behind the row; 0 for the COGS and payment rows. */
   accountId: number;
+  kind: ExpenseReportRowKind;
   /** Display code the trial balance prints (528, 5231, 52a12…). */
   code: string;
   accountCode: string;
@@ -675,6 +682,8 @@ export interface ExpenseReportRow {
   level: number;
   /** Net period movement (debit − credit). */
   amount: number;
+  /** The period movement per calendar month of the report year, January first. */
+  monthly: number[];
   debit: number;
   credit: number;
 }
@@ -682,9 +691,18 @@ export interface ExpenseReportRow {
 export interface ExpenseReportResult {
   from: string | null;
   to: string | null;
+  /** Calendar year the monthly columns belong to. */
+  year: number;
+  /** Column headings: January … December. */
+  months: string[];
   rows: ExpenseReportRow[];
+  /** Sum of every listed line, supplier payments included. */
   total: number;
+  /** Each month's total across every listed line, January first. */
+  monthTotals: number[];
   count: number;
+  /** How much of the total is cash paid to suppliers inside the period. */
+  supplierPayments: number;
 }
 
 export interface LedgerEntry {
