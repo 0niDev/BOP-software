@@ -9,9 +9,11 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { strFromU8, unzipSync, type Unzipped } from "fflate";
 import { AccountingService } from "../src/services/accountingService.js";
+import { ExpenseService } from "../src/services/expenseService.js";
 import { AccountService } from "../src/services/accountService.js";
 import { assignDisplayCodes } from "../src/services/displayCodes.js";
 import { ItemService } from "../src/services/itemService.js";
+import { PaymentService } from "../src/services/paymentService.js";
 import { CustomReportService } from "../src/services/customReportService.js";
 import { ManufacturingService } from "../src/services/manufacturingService.js";
 import { ReportService } from "../src/services/reportService.js";
@@ -623,6 +625,58 @@ describe("xlsx report exports", () => {
     expect(strings(files)).toContain("Totals");
     // Debit and credit are real numbers, so Excel can total the columns.
     expect(worksheet(files)).toContain("<v>120.5</v>");
+  });
+
+  it("prints customer recovery with per-customer rows and the method split", async () => {
+    const payments = new PaymentService(ctx.db);
+    await payments.receivePayment({
+      customerId: ctx.ids.customerId,
+      amount: 400,
+      paymentDate: saleDate,
+      paymentMethod: "CASH",
+      notes: "Recovery test",
+    });
+
+    const file = await xlsx.customerRecovery({ from: saleDate, to: saleDate });
+    expect(file.fileName).toBe(`customer-recovery_${saleDate}_to_${saleDate}.xlsx`);
+
+    const files = open(file.buffer);
+    expect(sheetNames(files)).toEqual(["Customer Recovery"]);
+    const text = strings(files);
+    expect(text).toContain("Customer Recovery — Cash Received");
+    expect(text).toContain("Demo Customer");
+    expect(text).toContain("Recovery test");
+    expect(text).toContain("CASH");
+    expect(worksheet(files)).toContain("<v>400</v>");
+  });
+
+  it("prints the expense report with trial-balance codes and the total", async () => {
+    const expenses = new ExpenseService(ctx.db);
+    await expenses.createExpense({
+      accountId: await accountId(ctx.db, "6000"),
+      expenseDate: "2026-10-09",
+      amount: 1250,
+      paymentMethod: "CASH",
+      description: "Office supplies",
+    });
+
+    // Two accounts moved: the office expense and the credit sale's COGS.
+    const report = await reports.expenseReport("2026-10-01", "2026-10-31");
+    expect(report.count).toBe(2);
+    expect(report.total).toBe(1750);
+
+    const file = await xlsx.expenseReport({ from: "2026-10-01", to: "2026-10-31" });
+    expect(file.fileName).toBe("expenses_2026-10-01_to_2026-10-31.xlsx");
+
+    const files = open(file.buffer);
+    expect(sheetNames(files)).toEqual(["Expenses"]);
+    const text = strings(files);
+    expect(text).toContain("Expenses (2)");
+    expect(text).toContain("General & Administrative Expenses");
+    for (const row of report.rows) expect(text).toContain(row.code);
+    expect(text).toContain("Total Expenses");
+    expect(worksheet(files)).toContain("<v>1250</v>");
+    expect(worksheet(files)).toContain("<v>1750</v>");
   });
 });
 

@@ -17,13 +17,16 @@ import {
   type DateRangeOptions,
   type TrialBalanceRow,
 } from "./accountingService.js";
-import { layoutTrialBalance } from "./trialBalanceLayout.js";
+import { compareAccountCode, layoutTrialBalance } from "./trialBalanceLayout.js";
 import type { PlFaceLine } from "./plFace.js";
 import { bsFaceLines, type BsFace } from "./bsFace.js";
 
 /** Informational material figures shown beside the trial balance; never in its totals. */
 export interface MaterialSummary {
-  /** Purchase-invoice line totals for the period, split by item type. */
+  /**
+   * Purchase-invoice lines plus journal-voucher debits to the inventory account,
+   * split by item type.
+   */
   rawPurchase: number;
   packingPurchase: number;
   /** What the production/packing consumption entries used, at their own cost. */
@@ -182,6 +185,64 @@ export interface LedgerEntry {
   beforeOpening?: boolean;
 }
 
+export type RecoveryMethod = "CASH" | "BANK" | "CHEQUE";
+
+/** One customer receipt inside the customer-recovery report. */
+export interface CustomerRecoveryReceipt {
+  receiptId: number;
+  voucherNumber: string;
+  receiptDate: string;
+  paymentMethod: RecoveryMethod;
+  amount: number;
+  notes: string | null;
+}
+
+/** One customer's collections for the period, with its subtotal. */
+export interface CustomerRecoveryParty {
+  partyId: number;
+  code: string;
+  name: string;
+  receipts: CustomerRecoveryReceipt[];
+  total: number;
+}
+
+/** Cash recovered from customers in a period: the money received against credit sales. */
+export interface CustomerRecoveryResult {
+  from: string | null;
+  to: string | null;
+  parties: CustomerRecoveryParty[];
+  total: number;
+  byMethod: Record<RecoveryMethod, number>;
+  receiptCount: number;
+}
+
+/** One expense account in the expense report: what the level spent in the period. */
+export interface ExpenseReportRow {
+  accountId: number;
+  /** Hierarchical display code the trial balance prints, e.g. 528 / 5231 / 52a12. */
+  code: string;
+  /** Stored chart-of-accounts code, kept for reference and exports. */
+  accountCode: string;
+  name: string;
+  /** CoA depth: 1 for a root, 2 under it, and so on. */
+  level: number;
+  /** Net period movement (debit − credit), the amount the level spent. */
+  amount: number;
+  debit: number;
+  credit: number;
+}
+
+/** Money spent in a period, taken from the expense accounts' trial-balance movement. */
+export interface ExpenseReportResult {
+  from: string | null;
+  to: string | null;
+  rows: ExpenseReportRow[];
+  /** Sum of every listed level (debit − credit). */
+  total: number;
+  /** Accounts that spent money in the period. */
+  count: number;
+}
+
 /** One posted line of a chart account's sub-ledger, with the account it hit. */
 export interface AccountLedgerRow extends LedgerEntry {
   /** Sub-account the line was posted to: the picked account or one below it. */
@@ -290,11 +351,12 @@ export class ReportService {
   }
 
   /**
-   * Material purchases and consumption for the report period. Purchases come
-   * straight from the purchase-invoice lines (each line keeps its own price, so
-   * a mid-month price change cannot be flattened); consumption comes from the
-   * production/packing consumption entries, each at the unit cost it was posted
-   * at. Informational only: the trial balance keeps its ledger totals.
+   * Material purchases and consumption for the report period. Purchases are the
+   * purchase-invoice lines (each line keeps its own price, so a mid-month price
+   * change cannot be flattened) plus journal vouchers posted to the inventory
+   * account; consumption comes from the production/packing consumption entries,
+   * each at the unit cost it was posted at. Informational only: the trial
+   * balance keeps its ledger totals.
    */
   private async materialSummary(
     from: string | null,
@@ -312,7 +374,14 @@ export class ReportService {
     };
   }
 
-  /** Purchase-invoice line totals by item type for the period. */
+  /**
+   * What came into the raw and packing material accounts in the period, by item
+   * type: purchase-invoice lines plus journal vouchers booked straight to the
+   * inventory account (a purchase with no bill behind it). Voucher debits are
+   * read from the ledger, so the figure keeps tying to the account ledger a user
+   * exports; stock returned from a reopened production order is not a purchase
+   * and stays out.
+   */
   private async materialPurchases(
     from: string | null,
     to: string | null,
@@ -331,6 +400,36 @@ export class ReportService {
     );
     const map = new Map<string, number>();
     for (const row of rows) map.set(row.item_type, toStorage(round2(Number(row.value ?? 0))));
+
+    // Journal vouchers posted to the inventory account itself (the debit side of
+    // a hand-written purchase entry) count as purchases too. The account code is
+    // what maps a voucher line back to its item type.
+    const vouchers = await this.db.all<{ account_code: string; value: number }>(
+      `SELECT a.account_code, ROUND(SUM(jel.debit), 2) value
+         FROM journal_entry_lines jel
+         JOIN journal_entries je ON je.id = jel.journal_entry_id
+         JOIN accounts a ON a.id = jel.account_id
+        WHERE je.company_id = ? AND je.is_posted = 1
+          AND je.voucher_type = 'JOURNAL'
+          AND a.account_code IN (?, ?)
+          AND (? IS NULL OR date(je.entry_date) >= date(?))
+          AND (? IS NULL OR date(je.entry_date) <= date(?))
+        GROUP BY a.id`,
+      [
+        this.companyId,
+        SystemAccountCodes.INVENTORY_RAW_MATERIALS,
+        SystemAccountCodes.INVENTORY_PACKING_MATERIALS,
+        from,
+        from,
+        to,
+        to,
+      ],
+    );
+    for (const row of vouchers) {
+      const itemType = INVENTORY_ITEM_TYPE_BY_CODE[row.account_code];
+      if (!itemType) continue;
+      map.set(itemType, toStorage(round2((map.get(itemType) ?? 0) + Number(row.value ?? 0))));
+    }
     return map;
   }
 
@@ -1635,6 +1734,140 @@ export class ReportService {
     return this.withRunningBalance(await this.db.all<Row>(sql, params));
   }
 
+  /**
+   * Customer recovery: every receipt from a customer in the period, grouped by
+   * customer with a subtotal, plus the grand total and its CASH/BANK/CHEQUE
+   * split. Only recorded receipts count — a cash/bank/cheque sale settled at
+   * invoice creation is not a receipt.
+   */
+  async customerRecovery(from?: string, to?: string): Promise<CustomerRecoveryResult> {
+    let sql = `
+      SELECT r.id AS receipt_id, r.voucher_number, r.receipt_date,
+             r.payment_method, r.amount, r.notes,
+             p.id AS party_id, p.code AS party_code, p.name AS party_name
+      FROM receipts r
+      JOIN parties p ON p.id = r.party_id
+      WHERE r.company_id = ?`;
+    const params: Array<string | number> = [this.companyId];
+    if (from) {
+      sql += " AND r.receipt_date >= ?";
+      params.push(from);
+    }
+    if (to) {
+      sql += " AND r.receipt_date <= ?";
+      params.push(to);
+    }
+    sql += " ORDER BY p.name, p.code, r.receipt_date, r.id";
+
+    const rows = await this.db.all<Row>(sql, params);
+    const parties = new Map<number, CustomerRecoveryParty>();
+    const byMethod: Record<RecoveryMethod, Decimal> = {
+      CASH: new Decimal(0),
+      BANK: new Decimal(0),
+      CHEQUE: new Decimal(0),
+    };
+    let total = new Decimal(0);
+    let receiptCount = 0;
+
+    for (const row of rows) {
+      const partyId = Number(row.party_id);
+      let party = parties.get(partyId);
+      if (!party) {
+        party = {
+          partyId,
+          code: String(row.party_code ?? ""),
+          name: String(row.party_name ?? ""),
+          receipts: [],
+          total: 0,
+        };
+        parties.set(partyId, party);
+      }
+      const amount = new Decimal(Number(row.amount ?? 0));
+      const method = String(row.payment_method) as RecoveryMethod;
+      party.receipts.push({
+        receiptId: Number(row.receipt_id),
+        voucherNumber: String(row.voucher_number ?? ""),
+        receiptDate: String(row.receipt_date ?? ""),
+        paymentMethod: method,
+        amount: toStorage(amount),
+        notes: row.notes == null ? null : String(row.notes),
+      });
+      party.total = toStorage(new Decimal(party.total).plus(amount));
+      byMethod[method] = byMethod[method].plus(amount);
+      total = total.plus(amount);
+      receiptCount += 1;
+    }
+
+    return {
+      from: from ?? null,
+      to: to ?? null,
+      parties: [...parties.values()],
+      total: toStorage(total),
+      byMethod: {
+        CASH: toStorage(byMethod.CASH),
+        BANK: toStorage(byMethod.BANK),
+        CHEQUE: toStorage(byMethod.CHEQUE),
+      },
+      receiptCount,
+    };
+  }
+
+  /**
+   * Expenses for a period: every expense account with movement in it, at the
+   * exact figures the trial balance carries (debit − credit for the period,
+   * display codes included), so the report always ties back to the TB's
+   * Expenses section. Zero-movement accounts are left out, matching the
+   * printed report; the total is the sum of what is listed.
+   */
+  async expenseReport(from?: string, to?: string): Promise<ExpenseReportResult> {
+    const tbRows = await this.accounting.getTrialBalance(this.companyId, {
+      from: from ?? null,
+      to: to ?? null,
+    });
+
+    const depthById = new Map<number, number>();
+    const byId = new Map(tbRows.map((row) => [row.accountId, row]));
+    const depthOf = (accountId: number): number => {
+      const cached = depthById.get(accountId);
+      if (cached != null) return cached;
+      let depth = 1;
+      const seen = new Set<number>();
+      let cursor = byId.get(accountId);
+      while (cursor?.parentAccountId != null && byId.has(cursor.parentAccountId)) {
+        if (seen.has(cursor.accountId)) break;
+        seen.add(cursor.accountId);
+        depth += 1;
+        cursor = byId.get(cursor.parentAccountId);
+      }
+      depthById.set(accountId, depth);
+      return depth;
+    };
+
+    const rows: ExpenseReportRow[] = tbRows
+      .filter((row) => row.accountType === "EXPENSE")
+      .map((row) => ({
+        accountId: row.accountId,
+        code: row.displayCode || row.accountCode,
+        accountCode: row.accountCode,
+        name: row.accountName,
+        level: depthOf(row.accountId),
+        amount: toStorage(new Decimal(row.debit).minus(row.credit)),
+        debit: row.debit,
+        credit: row.credit,
+      }))
+      .filter((row) => row.amount !== 0)
+      .sort((a, b) => compareAccountCode(a.code, b.code));
+
+    const total = rows.reduce((sum, row) => sum.plus(row.amount), new Decimal(0));
+    return {
+      from: from ?? null,
+      to: to ?? null,
+      rows,
+      total: toStorage(total),
+      count: rows.length,
+    };
+  }
+
   private withRunningBalance(
     rows: Row[],
     opts: { openingDate?: string | null } = {},
@@ -1684,7 +1917,7 @@ export class ReportService {
     }
     const lines: string[] = [];
     if (row.purchasedValue != null) {
-      lines.push(line("↳ Purchases (per invoices)", row.purchasedValue));
+      lines.push(line("↳ Purchases (invoices + JVs)", row.purchasedValue));
     }
     const tags = row.tagBreakdown ?? [];
     if (tags.length === 0) return lines;
@@ -1706,8 +1939,8 @@ export class ReportService {
     return [
       "",
       ["", escape("MATERIAL SUMMARY (INFORMATIONAL)"), ...Array(7).fill("")].join(","),
-      line("Raw Material Purchase (per invoices)", materials.rawPurchase),
-      line("Packing Material Purchase (per invoices)", materials.packingPurchase),
+      line("Raw Material Purchase (invoices + JVs)", materials.rawPurchase),
+      line("Packing Material Purchase (invoices + JVs)", materials.packingPurchase),
       line("Raw Material Consumed", materials.rawConsumed),
       line("Packing Material Consumed", materials.packingConsumed),
     ];

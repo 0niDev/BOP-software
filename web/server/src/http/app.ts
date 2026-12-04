@@ -1721,6 +1721,17 @@ export function createApp(
     res.json(await reports.cashBook(from, to));
   });
 
+  app.get("/api/reports/customer-recovery", requireAuth, async (req, res) => {
+    const { from, to } = dateRangeQuery(req);
+    res.json(await reports.customerRecovery(from, to));
+  });
+
+  /** Expenses for a period, per account, straight from the trial balance. */
+  app.get("/api/reports/expenses", requireAuth, async (req, res) => {
+    const { from, to } = dateRangeQuery(req);
+    res.json(await reports.expenseReport(from, to));
+  });
+
   app.get("/api/reports/party-ledger-all", requireAuth, async (req, res) => {
     const { from, to } = dateRangeQuery(req);
     const showOpening = req.query.showOpening === "1" || req.query.showOpening === "true";
@@ -1876,6 +1887,18 @@ export function createApp(
   app.get("/api/reports/cash-book.xlsx", requireAuth, async (req, res) => {
     const { from, to } = dateRangeQuery(req);
     const file = await reportXlsx.cashBook({ from, to });
+    sendXlsx(res, file.fileName, file.buffer);
+  });
+
+  app.get("/api/reports/customer-recovery.xlsx", requireAuth, async (req, res) => {
+    const { from, to } = dateRangeQuery(req);
+    const file = await reportXlsx.customerRecovery({ from, to });
+    sendXlsx(res, file.fileName, file.buffer);
+  });
+
+  app.get("/api/reports/expenses.xlsx", requireAuth, async (req, res) => {
+    const { from, to } = dateRangeQuery(req);
+    const file = await reportXlsx.expenseReport({ from, to });
     sendXlsx(res, file.fileName, file.buffer);
   });
 

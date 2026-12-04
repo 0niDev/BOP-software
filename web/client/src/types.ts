@@ -637,6 +637,56 @@ export interface ReportsBundle {
   customBs: CustomReport;
 }
 
+export type RecoveryMethod = "CASH" | "BANK" | "CHEQUE";
+
+export interface CustomerRecoveryReceipt {
+  receiptId: number;
+  voucherNumber: string;
+  receiptDate: string;
+  paymentMethod: RecoveryMethod;
+  amount: number;
+  notes: string | null;
+}
+
+export interface CustomerRecoveryParty {
+  partyId: number;
+  code: string;
+  name: string;
+  receipts: CustomerRecoveryReceipt[];
+  total: number;
+}
+
+export interface CustomerRecoveryResult {
+  from: string | null;
+  to: string | null;
+  parties: CustomerRecoveryParty[];
+  total: number;
+  byMethod: Record<RecoveryMethod, number>;
+  receiptCount: number;
+}
+
+export interface ExpenseReportRow {
+  accountId: number;
+  /** Display code the trial balance prints (528, 5231, 52a12…). */
+  code: string;
+  accountCode: string;
+  name: string;
+  /** Chart-of-accounts depth: 1 for a root. */
+  level: number;
+  /** Net period movement (debit − credit). */
+  amount: number;
+  debit: number;
+  credit: number;
+}
+
+export interface ExpenseReportResult {
+  from: string | null;
+  to: string | null;
+  rows: ExpenseReportRow[];
+  total: number;
+  count: number;
+}
+
 export interface LedgerEntry {
   date: string;
   voucherNumber: string;

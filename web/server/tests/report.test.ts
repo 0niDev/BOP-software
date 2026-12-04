@@ -3,6 +3,7 @@ import { insertRow } from "../src/repositories/base.js";
 import { AccountingService } from "../src/services/accountingService.js";
 import { AccountService } from "../src/services/accountService.js";
 import { ItemService } from "../src/services/itemService.js";
+import { ExpenseService } from "../src/services/expenseService.js";
 import { PartyService } from "../src/services/partyService.js";
 import { PaymentService } from "../src/services/paymentService.js";
 import { ReportService } from "../src/services/reportService.js";
@@ -553,5 +554,96 @@ describe("ReportService", () => {
     expect(firstHalf.opening).toBe(0);
     expect(firstHalf.debit).toBe(300);
     expect(firstHalf.balance).toBe(300);
+  });
+
+  it("reports the month's customer receipts by customer and method", async () => {
+    await payments.receivePayment({
+      customerId: ctx.ids.customerId,
+      amount: 1000,
+      paymentDate: "2026-10-05",
+      paymentMethod: "CASH",
+      notes: "Part payment",
+    });
+    await payments.receivePayment({
+      customerId: ctx.ids.customerId,
+      amount: 500,
+      paymentDate: "2026-10-20",
+      paymentMethod: "BANK",
+    });
+    // Outside the requested month: must not count.
+    await payments.receivePayment({
+      customerId: ctx.ids.customerId,
+      amount: 700,
+      paymentDate: "2026-09-30",
+      paymentMethod: "CHEQUE",
+    });
+
+    const report = await reports.customerRecovery("2026-10-01", "2026-10-31");
+    expect(report.receiptCount).toBe(2);
+    expect(report.total).toBe(1500);
+    expect(report.byMethod).toEqual({ CASH: 1000, BANK: 500, CHEQUE: 0 });
+    expect(report.parties).toHaveLength(1);
+    const customer = report.parties[0]!;
+    expect(customer.partyId).toBe(ctx.ids.customerId);
+    expect(customer.total).toBe(1500);
+    expect(customer.receipts.map((receipt) => receipt.amount)).toEqual([1000, 500]);
+    expect(customer.receipts[0]?.notes).toBe("Part payment");
+  });
+
+  it("reports the period's expenses per trial-balance account", async () => {
+    const expenses = new ExpenseService(ctx.db);
+    const admin = await accountId(ctx.db, "6000");
+    const selling = await accountId(ctx.db, "6100");
+    const unused = await accountId(ctx.db, "5000");
+
+    await expenses.createExpense({
+      accountId: admin,
+      expenseDate: "2026-10-05",
+      amount: 3000,
+      paymentMethod: "CASH",
+    });
+    await expenses.createExpense({
+      accountId: selling,
+      expenseDate: "2026-10-06",
+      amount: 500,
+      paymentMethod: "BANK",
+    });
+    // Outside the period: must not appear.
+    await expenses.createExpense({
+      accountId: admin,
+      expenseDate: "2026-09-30",
+      amount: 200,
+      paymentMethod: "CASH",
+    });
+    // A pay-later bill still debits the expense account, so the TB-based
+    // report counts it like the Expenses section does.
+    await expenses.createExpense({
+      accountId: selling,
+      expenseDate: "2026-10-10",
+      amount: 700,
+      paymentMethod: "CASH",
+      payLater: true,
+    });
+
+    const report = await reports.expenseReport("2026-10-01", "2026-10-31");
+    expect(report.count).toBe(2);
+    expect(report.total).toBe(4200);
+
+    const adminRow = report.rows.find((row) => row.accountId === admin)!;
+    expect(adminRow.name).toBe("General & Administrative Expenses");
+    expect(adminRow.amount).toBe(3000);
+    expect(adminRow.level).toBe(1);
+    expect(adminRow.code).not.toBe("");
+
+    const sellingRow = report.rows.find((row) => row.accountId === selling)!;
+    expect(sellingRow.amount).toBe(1200);
+
+    // Zero-movement accounts are left out, like the printed Expenses section.
+    expect(report.rows.some((row) => row.accountId === unused)).toBe(false);
+
+    // No dates = every posted entry.
+    const all = await reports.expenseReport();
+    expect(all.count).toBe(2);
+    expect(all.total).toBe(4400);
   });
 });

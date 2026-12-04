@@ -8,7 +8,7 @@ import { saveBlob } from "../lib/download";
 import { formatDate, moneySide, sideOf } from "../lib/format";
 import { usePageVisible } from "../lib/pageVisibility";
 import { exportPeriods } from "../lib/periods";
-import type { Account, AccountLedger, AccountLedgerRow, AccountType, AllPartyLedgers, BalanceSheet, CustomReport, CustomReportKind, LedgerEntry, Party, PartyBalance, PartyLedgerWithBalance, PartyProductSales, PartyType, ProfitAndLoss, TrialBalance, TrialBalanceRow } from "../types";
+import type { Account, AccountLedger, AccountLedgerRow, AccountType, AllPartyLedgers, BalanceSheet, CustomReport, CustomReportKind, CustomerRecoveryResult, ExpenseReportResult, LedgerEntry, Party, PartyBalance, PartyLedgerWithBalance, PartyProductSales, PartyType, ProfitAndLoss, TrialBalance, TrialBalanceRow } from "../types";
 
 /** Chart-of-accounts order: assets, liabilities, equity, revenue, expenses. */
 const COA_ORDER: AccountType[] = ["ASSET", "LIABILITY", "EQUITY", "REVENUE", "EXPENSE"];
@@ -551,7 +551,7 @@ function GroupedTbRows({ group, showUnpriced, showStock, showBalances }: Grouped
                 ) : used != null ? (
                   <>
                     {row.purchasedValue != null &&
-                      memoRow(`${row.accountId}-purchases`, "Purchases (per invoices)", row.purchasedValue, true)}
+                      memoRow(`${row.accountId}-purchases`, "Purchases (invoices + JVs)", row.purchasedValue, true)}
                     {memoRow(`${row.accountId}-used`, "Used in production", used, true)}
                     {showStock && hasStock && memoRow(`${row.accountId}-stock`, "In stock", stockTotal, true)}
                     {tags.map((tag) =>
@@ -696,6 +696,8 @@ export default function TrialBalancePage({ section = "reports" }: { section?: Re
   const showPartyProducts = showAll || section === "report-party-product-sales";
   const showPartyPurchases = showAll || section === "report-party-product-purchases";
   const showCash = showAll || section === "report-cash-book";
+  const showRecovery = showAll || section === "report-customer-recovery";
+  const showExpenseReport = showAll || section === "report-expenses";
   const showExport = showAll || section === "report-export";
   const showPeriod = showListing || showTb || showPl || showBs;
 
@@ -743,6 +745,23 @@ export default function TrialBalancePage({ section = "reports" }: { section?: Re
   const [cashBook, setCashBook] = useState<LedgerEntry[]>([]);
   const [cashLoaded, setCashLoaded] = useState(false);
   const [cashBusy, setCashBusy] = useState(false);
+
+  // Customer recovery is month-based and opens on the latest month.
+  const recoveryMonths = exportPeriods("Monthly");
+  const [recoveryIndex, setRecoveryIndex] = useState(() =>
+    Math.max(exportPeriods("Monthly").length - 1, 0),
+  );
+  const recoveryPeriod =
+    recoveryMonths[Math.min(recoveryIndex, recoveryMonths.length - 1)];
+  const [recovery, setRecovery] = useState<CustomerRecoveryResult | null>(null);
+  const [recoveryBusy, setRecoveryBusy] = useState(false);
+
+  // Expenses for a period, straight from the trial balance.
+  const [expenseFrom, setExpenseFrom] = useState("");
+  const [expenseTo, setExpenseTo] = useState("");
+  const [expenseReport, setExpenseReport] = useState<ExpenseReportResult | null>(null);
+  const [expenseLoaded, setExpenseLoaded] = useState(false);
+  const [expenseBusy, setExpenseBusy] = useState(false);
 
   const [allPartyLedgers, setAllPartyLedgers] = useState<AllPartyLedgers | null>(null);
   const [allFrom, setAllFrom] = useState("");
@@ -821,6 +840,20 @@ export default function TrialBalancePage({ section = "reports" }: { section?: Re
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pageVisible]);
 
+  // Recovery opens on the latest month and reloads when the month changes.
+  useEffect(() => {
+    if (!pageVisible || !showRecovery || !recoveryPeriod) return;
+    void loadCustomerRecovery();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pageVisible, showRecovery, recoveryIndex]);
+
+  // The expense report opens on all posted entries; the period can be narrowed.
+  useEffect(() => {
+    if (!pageVisible || !showExpenseReport) return;
+    void loadExpenseReport();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pageVisible, showExpenseReport]);
+
   // The picker's list only matters on this section, so it loads on demand.
   useEffect(() => {
     if (!showAccountLedger || accounts.length > 0) return;
@@ -873,6 +906,32 @@ export default function TrialBalancePage({ section = "reports" }: { section?: Re
       setError(errorMessage(err, "Failed to load cash book."));
     } finally {
       setCashBusy(false);
+    }
+  }
+
+  async function loadCustomerRecovery(): Promise<void> {
+    if (!recoveryPeriod) return;
+    setRecoveryBusy(true);
+    setError(null);
+    try {
+      setRecovery(await api.customerRecovery(recoveryPeriod.from, recoveryPeriod.to));
+    } catch (err) {
+      setError(errorMessage(err, "Failed to load customer recovery."));
+    } finally {
+      setRecoveryBusy(false);
+    }
+  }
+
+  async function loadExpenseReport(): Promise<void> {
+    setExpenseBusy(true);
+    setError(null);
+    try {
+      setExpenseReport(await api.expenseReport(expenseFrom || undefined, expenseTo || undefined));
+      setExpenseLoaded(true);
+    } catch (err) {
+      setError(errorMessage(err, "Failed to load the expense report."));
+    } finally {
+      setExpenseBusy(false);
     }
   }
 
@@ -1414,14 +1473,13 @@ export default function TrialBalancePage({ section = "reports" }: { section?: Re
                 <tr>
                   <th>Heading</th>
                   <th className="num">Amount</th>
-                  <th className="num">Dr/Cr</th>
                 </tr>
               </thead>
               <tbody>
                 {(
                   [
-                    ["Raw Material Purchase (per invoices)", tb.materials.rawPurchase, false],
-                    ["Packing Material Purchase (per invoices)", tb.materials.packingPurchase, false],
+                    ["Raw Material Purchase (invoices + JVs)", tb.materials.rawPurchase, false],
+                    ["Packing Material Purchase (invoices + JVs)", tb.materials.packingPurchase, false],
                     ["Raw Material Consumed", tb.materials.rawConsumed, true],
                     ["Packing Material Consumed", tb.materials.packingConsumed, true],
                   ] as Array<[string, number, boolean]>
@@ -1429,15 +1487,15 @@ export default function TrialBalancePage({ section = "reports" }: { section?: Re
                   <tr key={label} className={bold ? "total" : undefined}>
                     <td>{label}</td>
                     <td className="num">{moneySide(value, "Dr")}</td>
-                    <td className="num">Dr</td>
                   </tr>
                 ))}
               </tbody>
             </table>
             <p style={{ opacity: 0.7, fontSize: 12, marginBottom: 0 }}>
               Informational only, not part of the trial balance totals. Purchases come from the
-              purchase-invoice lines (each line keeps its own price); consumption comes from the
-              production and packing entries in the order they were consumed.
+              purchase-invoice lines plus journal vouchers posted to the inventory account
+              (each invoice line keeps its own price); consumption comes from the production and
+              packing entries in the order they were consumed.
             </p>
           </div>
         )}
@@ -1695,6 +1753,176 @@ export default function TrialBalancePage({ section = "reports" }: { section?: Re
           for full history.
         </p>
         {puLoaded && partyPurchases && <PartyProductTable report={partyPurchases} />}
+      </div>
+      )}
+
+      {showRecovery && (
+      <div className="card" id="report-customer-recovery">
+        <h2>Customer Recovery — Cash Received</h2>
+        <div className="row" style={{ flexWrap: "wrap" }}>
+          <div style={{ minWidth: 260 }}>
+            <label>Month</label>
+            <SearchableSelect
+              value={String(recoveryIndex)}
+              onChange={(next) => setRecoveryIndex(Number(next))}
+              placeholder="Month"
+              emptyText="No months"
+              options={recoveryMonths.map((period, index) => ({
+                value: String(index),
+                label: period.label,
+              }))}
+            />
+          </div>
+          <button
+            onClick={() =>
+              void exportXlsx(
+                "customer-recovery",
+                () => api.customerRecoveryXlsx(recoveryPeriod?.from, recoveryPeriod?.to),
+                `customer-recovery_${periodTag(recoveryPeriod?.from ?? "", recoveryPeriod?.to ?? "")}.xlsx`,
+              )
+            }
+            disabled={xlsxBusy !== null || !recovery}
+          >
+            {xlsxBusy === "customer-recovery" ? "Preparing…" : "Export Excel"}
+          </button>
+        </div>
+        <p style={{ opacity: 0.7, fontSize: 12, marginBottom: 12 }}>
+          Every receipt recorded against a customer in the selected month, grouped by
+          customer. Cash/bank/cheque invoices settled at creation are not receipts.
+        </p>
+        {recoveryBusy && !recovery && <p>Loading…</p>}
+        {recovery && (
+          <table>
+            <thead>
+              <tr>
+                <th>Customer</th>
+                <th>Date</th>
+                <th>Voucher</th>
+                <th>Method</th>
+                <th>Reference</th>
+                <th className="num">Amount</th>
+              </tr>
+            </thead>
+            <tbody>
+              {recovery.parties.length === 0 && (
+                <tr>
+                  <td colSpan={6} style={{ opacity: 0.7 }}>
+                    No receipts from customers in this month.
+                  </td>
+                </tr>
+              )}
+              {recovery.parties.map((party) => (
+                <Fragment key={party.partyId}>
+                  <tr>
+                    <td
+                      colSpan={5}
+                      style={{
+                        background: "var(--accent-soft)",
+                        fontWeight: 700,
+                        letterSpacing: "0.03em",
+                        fontSize: 12,
+                      }}
+                    >
+                      {party.name}
+                      {party.code ? ` (${party.code})` : ""} — {party.receipts.length} receipt(s)
+                    </td>
+                    <td
+                      className="num"
+                      style={{ background: "var(--accent-soft)", fontWeight: 700 }}
+                    >
+                      {money(party.total)}
+                    </td>
+                  </tr>
+                  {party.receipts.map((receipt) => (
+                    <tr key={receipt.receiptId}>
+                      <td />
+                      <td>{formatDate(receipt.receiptDate)}</td>
+                      <td>{receipt.voucherNumber}</td>
+                      <td>{receipt.paymentMethod}</td>
+                      <td>{receipt.notes ?? "—"}</td>
+                      <td className="num">{money(receipt.amount)}</td>
+                    </tr>
+                  ))}
+                </Fragment>
+              ))}
+              <tr className="total">
+                <td colSpan={5}>
+                  Grand total ({recovery.receiptCount} receipts) · CASH{" "}
+                  {money(recovery.byMethod.CASH)} · BANK {money(recovery.byMethod.BANK)} · CHEQUE{" "}
+                  {money(recovery.byMethod.CHEQUE)}
+                </td>
+                <td className="num">{money(recovery.total)}</td>
+              </tr>
+            </tbody>
+          </table>
+        )}
+      </div>
+      )}
+
+      {showExpenseReport && (
+      <div className="card" id="report-expenses">
+        <h2>Expenses{expenseReport ? ` (${expenseReport.count})` : ""}</h2>
+        <div className="row" style={{ flexWrap: "wrap" }}>
+          <div>
+            <label>From</label>
+            <input type="date" value={expenseFrom} onChange={(e) => setExpenseFrom(e.target.value)} />
+          </div>
+          <div>
+            <label>To</label>
+            <input type="date" value={expenseTo} onChange={(e) => setExpenseTo(e.target.value)} />
+          </div>
+          <button className="primary" onClick={() => void loadExpenseReport()} disabled={expenseBusy}>
+            {expenseBusy ? "Loading…" : "Generate report"}
+          </button>
+          <button
+            onClick={() =>
+              void exportXlsx(
+                "expenses",
+                () => api.expenseReportXlsx(expenseFrom || undefined, expenseTo || undefined),
+                `expenses_${periodTag(expenseFrom, expenseTo)}.xlsx`,
+              )
+            }
+            disabled={xlsxBusy !== null}
+          >
+            {xlsxBusy === "expenses" ? "Preparing…" : "Export Excel"}
+          </button>
+        </div>
+        <p style={{ opacity: 0.7, fontSize: 12, marginBottom: 12 }}>
+          Every expense account with movement in the period, at the same display codes and
+          figures as the trial balance's Expenses section. Leave the dates empty for all posted
+          entries.
+        </p>
+        {expenseLoaded && expenseReport && (
+          <table>
+            <thead>
+              <tr>
+                <th>Code</th>
+                <th>Expense level</th>
+                <th className="num">Amount</th>
+              </tr>
+            </thead>
+            <tbody>
+              {expenseReport.rows.length === 0 && (
+                <tr>
+                  <td colSpan={3} style={{ opacity: 0.7 }}>
+                    No expense movement in this period.
+                  </td>
+                </tr>
+              )}
+              {expenseReport.rows.map((row) => (
+                <tr key={row.accountId}>
+                  <td>{row.code}</td>
+                  <td style={{ paddingLeft: 8 }}>{row.name}</td>
+                  <td className="num">{money(row.amount)}</td>
+                </tr>
+              ))}
+              <tr className="total">
+                <td colSpan={2}>Total Expenses</td>
+                <td className="num">{money(expenseReport.total)}</td>
+              </tr>
+            </tbody>
+          </table>
+        )}
       </div>
       )}
 

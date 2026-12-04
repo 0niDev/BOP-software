@@ -109,6 +109,8 @@ export const NAV_SECTIONS: ReadonlyArray<{ title: string; items: readonly NavEnt
           { id: "report-party-product-sales", label: "Party Product Sales" },
           { id: "report-party-product-purchases", label: "Party Product Purchases" },
           { id: "report-cash-book", label: "Cash Book" },
+          { id: "report-customer-recovery", label: "Customer Recovery" },
+          { id: "report-expenses", label: "Expense Report" },
           { id: "report-export", label: "Export Reports" },
         ],
       },

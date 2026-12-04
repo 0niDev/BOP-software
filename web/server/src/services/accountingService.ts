@@ -101,8 +101,9 @@ export interface TrialBalanceRow {
   /** Inventory accounts carrying material into production: the consumed side. */
   usedValue?: number;
   /**
-   * Raw/packing only: purchases for the period taken from the purchase-invoice
-   * lines, so each line keeps the price it was billed at. Memo only.
+   * Raw/packing only: purchases for the period — purchase-invoice lines, so each
+   * line keeps the price it was billed at, plus journal vouchers booked straight
+   * to the inventory account. Memo only.
    */
   purchasedValue?: number;
   /**

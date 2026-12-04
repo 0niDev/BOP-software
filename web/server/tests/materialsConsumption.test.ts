@@ -189,6 +189,58 @@ describe("ReportService.materialsConsumption", () => {
     expect(tb.rows.find((row) => row.accountCode === "1210")?.purchasedValue).toBe(100);
   });
 
+  it("counts a journal voucher posted to the inventory account as a purchase", async () => {
+    await buy(rawItemId, 10, 50, "2026-11-08");
+    await buy(packingItemId, 4, 25, "2026-11-08");
+
+    // Material bought without a purchase bill: the debit lands on the account
+    // through a journal voucher, so it belongs in the purchase figure.
+    await accounting.postJournalEntry({
+      voucherType: "JOURNAL",
+      entryDate: "2026-11-12",
+      narration: "Raw material bought without a bill",
+      lines: [
+        { accountId: await accountId(ctx.db, "1200"), debit: 300 },
+        { accountId: await accountId(ctx.db, "3100"), credit: 300 },
+      ],
+    });
+    await accounting.postJournalEntry({
+      voucherType: "JOURNAL",
+      entryDate: "2026-11-12",
+      narration: "Packing material bought without a bill",
+      lines: [
+        { accountId: await accountId(ctx.db, "1210"), debit: 70 },
+        { accountId: await accountId(ctx.db, "3100"), credit: 70 },
+      ],
+    });
+    // Stock returned by a reopened order is not a purchase.
+    await accounting.postJournalEntry({
+      voucherType: "MANUFACTURING",
+      entryDate: "2026-11-13",
+      narration: "Raw material returned from a reopened order",
+      lines: [
+        { accountId: await accountId(ctx.db, "1200"), debit: 200 },
+        { accountId: await accountId(ctx.db, "5002"), credit: 200 },
+      ],
+    });
+    // A voucher dated outside the period stays out of it.
+    await accounting.postJournalEntry({
+      voucherType: "JOURNAL",
+      entryDate: "2026-12-02",
+      narration: "December purchase",
+      lines: [
+        { accountId: await accountId(ctx.db, "1200"), debit: 900 },
+        { accountId: await accountId(ctx.db, "3100"), credit: 900 },
+      ],
+    });
+
+    const tb = await reports.trialBalance({ from: "2026-11-01", to: "2026-11-30" });
+    expect(tb.materials.rawPurchase).toBe(800);
+    expect(tb.materials.packingPurchase).toBe(170);
+    expect(tb.rows.find((row) => row.accountCode === "1200")?.purchasedValue).toBe(800);
+    expect(tb.rows.find((row) => row.accountCode === "1210")?.purchasedValue).toBe(170);
+  });
+
   it("puts the periodic figure on the trial balance, per material type", async () => {
     await buy(rawItemId, 10, 50);
     await buy(packingItemId, 4, 25);

@@ -51,6 +51,8 @@ export type ReportPage =
   | "report-party-product-sales"
   | "report-party-product-purchases"
   | "report-cash-book"
+  | "report-customer-recovery"
+  | "report-expenses"
   | "report-profit-loss"
   | "report-balance-sheet"
   | "report-export";

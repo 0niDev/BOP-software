@@ -1064,6 +1064,139 @@ export class ReportXlsx {
   }
 
   /**
+   * Cash recovered from customers: one customer band with its receipts and
+   * subtotal, then the grand total and its CASH/BANK/CHEQUE split. The same
+   * figures the on-screen customer recovery report shows.
+   */
+  async customerRecovery(options: DateRangeOptions): Promise<XlsxFile> {
+    const report = await this.reports.customerRecovery(
+      options.from ?? undefined,
+      options.to ?? undefined,
+    );
+    const PARTY: Style = { fontWeight: "bold", backgroundColor: "#DDE3ED" };
+    const data: SheetData = [
+      ...heading("Customer Recovery — Cash Received", periodLabel(options.from, options.to)),
+      [
+        text("Customer", HEADER),
+        text("Code", HEADER),
+        text("Date", HEADER),
+        text("Voucher", HEADER),
+        text("Method", HEADER),
+        text("Reference", HEADER),
+        text("Amount", HEADER),
+      ],
+    ];
+    for (const party of report.parties) {
+      data.push([
+        text(party.name, PARTY),
+        text(party.code, PARTY),
+        text(`${party.receipts.length} receipt(s)`, PARTY),
+        null,
+        null,
+        text("Customer total", PARTY),
+        money(party.total, PARTY),
+      ]);
+      for (const receipt of party.receipts) {
+        data.push([
+          null,
+          null,
+          text(formatDayMonthYear(receipt.receiptDate) || receipt.receiptDate),
+          text(receipt.voucherNumber),
+          text(receipt.paymentMethod),
+          text(receipt.notes ?? ""),
+          money(receipt.amount),
+        ]);
+      }
+      data.push([]);
+    }
+    data.push([
+      text(`Grand total (${report.receiptCount} receipts)`, TOTAL),
+      null,
+      null,
+      null,
+      null,
+      null,
+      money(report.total, TOTAL),
+    ]);
+    data.push([], [
+      text("CASH", TOTAL),
+      null,
+      null,
+      null,
+      null,
+      null,
+      money(report.byMethod.CASH, TOTAL),
+    ], [
+      text("BANK", TOTAL),
+      null,
+      null,
+      null,
+      null,
+      null,
+      money(report.byMethod.BANK, TOTAL),
+    ], [
+      text("CHEQUE", TOTAL),
+      null,
+      null,
+      null,
+      null,
+      null,
+      money(report.byMethod.CHEQUE, TOTAL),
+    ]);
+    return {
+      fileName: `customer-recovery_${periodSlug(options.from, options.to)}.xlsx`,
+      buffer: await this.write([
+        {
+          data,
+          sheet: "Customer Recovery",
+          columns: [
+            { width: 32 },
+            { width: 12 },
+            { width: 14 },
+            { width: 14 },
+            { width: 12 },
+            { width: 32 },
+            { width: 16 },
+          ],
+          stickyRowsCount: 6,
+          orientation: "landscape",
+        },
+      ]),
+    };
+  }
+
+  /**
+   * Expenses for a period: one line per expense account, at the same figures
+   * and display codes the trial balance's Expenses section prints, then the
+   * total. The on-screen Expense Report renders the same call.
+   */
+  async expenseReport(options: DateRangeOptions): Promise<XlsxFile> {
+    const report = await this.reports.expenseReport(
+      options.from ?? undefined,
+      options.to ?? undefined,
+    );
+    const data: SheetData = [
+      ...heading(`Expenses (${report.count})`, periodLabel(options.from, options.to)),
+      [text("Code", HEADER), text("Expense level", HEADER), text("Amount", HEADER)],
+    ];
+    for (const row of report.rows) {
+      data.push([text(row.code), text(row.name), money(row.amount)]);
+    }
+    data.push([], [text("Total Expenses", TOTAL), null, money(report.total, TOTAL)]);
+    return {
+      fileName: `expenses_${periodSlug(options.from, options.to)}.xlsx`,
+      buffer: await this.write([
+        {
+          data,
+          sheet: "Expenses",
+          columns: [{ width: 12 }, { width: 48 }, { width: 18 }],
+          stickyRowsCount: 6,
+        },
+      ]),
+    };
+  }
+
+  /**
    * One workbook holding the four period reports, one sheet each — the Excel
    * counterpart of reportService.exportAllCsv(). The balance sheet is printed
    * as at the period end, exactly like that CSV.
@@ -1521,7 +1654,7 @@ export class ReportXlsx {
               : used != null
                 ? [
                     ...(row.purchasedValue != null
-                      ? [memo("↳ Purchases (per invoices)", row.purchasedValue)]
+                      ? [memo("↳ Purchases (invoices + JVs)", row.purchasedValue)]
                       : []),
                     memo("↳ Used in production", used),
                     ...(showStock && tags.length > 0 ? [memo("↳ In stock", stock)] : []),
@@ -1579,8 +1712,8 @@ export class ReportXlsx {
       [text("MATERIAL SUMMARY (INFORMATIONAL)", SECTION)],
       ...(
         [
-          ["Raw Material Purchase (per invoices)", report.materials.rawPurchase, false],
-          ["Packing Material Purchase (per invoices)", report.materials.packingPurchase, false],
+          ["Raw Material Purchase (invoices + JVs)", report.materials.rawPurchase, false],
+          ["Packing Material Purchase (invoices + JVs)", report.materials.packingPurchase, false],
           ["Raw Material Consumed", report.materials.rawConsumed, true],
           ["Packing Material Consumed", report.materials.packingConsumed, true],
         ] as Array<[string, number, boolean]>
@@ -1598,7 +1731,7 @@ export class ReportXlsx {
       [
         null,
         text(
-          "Purchases from invoice lines; consumption from production/packing entries. Not included in the totals above.",
+          "Purchases from invoice lines plus journal vouchers; consumption from production/packing entries. Not included in the totals above.",
           MUTED,
         ),
       ],

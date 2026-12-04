@@ -22,6 +22,8 @@ import type {
   CustomHeading,
   CustomReport,
   CustomReportKind,
+  CustomerRecoveryResult,
+  ExpenseReportResult,
   DashboardData,
   DatabaseInfo,
   DbCurrent,
@@ -977,6 +979,22 @@ export const api = {
     const suffix = params.toString();
     return request<LedgerEntry[]>(`/api/reports/cash-book${suffix ? `?${suffix}` : ""}`);
   },
+  customerRecovery: (from?: string, to?: string) => {
+    const params = new URLSearchParams();
+    if (from) params.set("from", from);
+    if (to) params.set("to", to);
+    const suffix = params.toString();
+    return request<CustomerRecoveryResult>(
+      `/api/reports/customer-recovery${suffix ? `?${suffix}` : ""}`,
+    );
+  },
+  expenseReport: (from?: string, to?: string) => {
+    const params = new URLSearchParams();
+    if (from) params.set("from", from);
+    if (to) params.set("to", to);
+    const suffix = params.toString();
+    return request<ExpenseReportResult>(`/api/reports/expenses${suffix ? `?${suffix}` : ""}`);
+  },
   partyLedgerAll: (from?: string, to?: string, showOpening = false, type?: PartyType) => {
     const params = new URLSearchParams();
     if (from) params.set("from", from);
@@ -1082,6 +1100,10 @@ export const api = {
     ),
   cashBookXlsx: (from?: string, to?: string) =>
     requestBlob(`/api/reports/cash-book.xlsx${periodQuery(from, to)}`),
+  customerRecoveryXlsx: (from?: string, to?: string) =>
+    requestBlob(`/api/reports/customer-recovery.xlsx${periodQuery(from, to)}`),
+  expenseReportXlsx: (from?: string, to?: string) =>
+    requestBlob(`/api/reports/expenses.xlsx${periodQuery(from, to)}`),
   notesXlsx: (from?: string, to?: string, kind: CustomReportKind = "PL", asAt?: string) =>
     requestBlob(
       `/api/reports/notes.xlsx${customReportQuery(
