@@ -243,14 +243,17 @@ describe("ReportService", () => {
       "Account Code,Account Name,Type,Opening Debit,Opening Credit,Debit,Credit,Closing Debit,Closing Credit",
     );
     expect(lines[lines.length - 1]).toContain("TOTAL");
-    // One header + one line per account + any inventory memo line + the TOTAL line.
+    // One header + one line per account + any inventory memo line + the
+    // material summary block + the TOTAL line.
     const { rows } = await reports.trialBalance();
     const memoLines = rows.reduce((count, row) => {
       // Finished goods carry one total for what the invoices sold.
       if (row.soldValue != null) return count + 1;
-      return count + (row.tagBreakdown?.length ? row.tagBreakdown.length + 1 : 0);
+      let linesForRow = count + (row.tagBreakdown?.length ? row.tagBreakdown.length + 1 : 0);
+      if (row.purchasedValue != null) linesForRow += 1;
+      return linesForRow;
     }, 0);
-    expect(lines).toHaveLength(rows.length + memoLines + 2);
+    expect(lines).toHaveLength(rows.length + memoLines + 6 + 2);
   });
 
   it("organizes the all-reports bundle's trial balance like the CoA", async () => {

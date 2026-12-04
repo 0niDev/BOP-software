@@ -171,6 +171,24 @@ describe("ReportService.materialsConsumption", () => {
     expect(result.total.purchases).toBe(600);
   });
 
+  it("values purchases from invoice lines and consumption from the order entries", async () => {
+    // Same item bought twice in the month at different prices: each line keeps
+    // its own price, so the purchase total is 500 + 700.
+    await buy(rawItemId, 10, 50, "2026-11-08");
+    await buy(rawItemId, 10, 70, "2026-11-09");
+    await buy(packingItemId, 4, 25, "2026-11-08");
+    await consumeOrder("production", rawItemId, "2026-11-10", 4, 50, "PO-1");
+    await consumeOrder("packing", packingItemId, "2026-11-11", 2, 25, "PK-1");
+
+    const tb = await reports.trialBalance({ from: "2026-11-01", to: "2026-11-30" });
+    expect(tb.materials.rawPurchase).toBe(1200);
+    expect(tb.materials.packingPurchase).toBe(100);
+    expect(tb.materials.rawConsumed).toBe(200);
+    expect(tb.materials.packingConsumed).toBe(50);
+    expect(tb.rows.find((row) => row.accountCode === "1200")?.purchasedValue).toBe(1200);
+    expect(tb.rows.find((row) => row.accountCode === "1210")?.purchasedValue).toBe(100);
+  });
+
   it("puts the periodic figure on the trial balance, per material type", async () => {
     await buy(rawItemId, 10, 50);
     await buy(packingItemId, 4, 25);

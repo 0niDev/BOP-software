@@ -101,6 +101,11 @@ export interface TrialBalanceRow {
   /** Inventory accounts carrying material into production: the consumed side. */
   usedValue?: number;
   /**
+   * Raw/packing only: purchases for the period taken from the purchase-invoice
+   * lines, so each line keeps the price it was billed at. Memo only.
+   */
+  purchasedValue?: number;
+  /**
    * Raw/packing only: the periodic consumption (`opening + purchases − stock`)
    * as the old software reported it. Derived, not a balance, and only on a
    * report that ends today — see `ReportService.materialsConsumption`.

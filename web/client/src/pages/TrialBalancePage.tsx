@@ -550,31 +550,9 @@ function GroupedTbRows({ group, showUnpriced, showStock, showBalances }: Grouped
                   memoRow(`${row.accountId}-sold`, "Sold FG (per invoices)", sold, true)
                 ) : used != null ? (
                   <>
+                    {row.purchasedValue != null &&
+                      memoRow(`${row.accountId}-purchases`, "Purchases (per invoices)", row.purchasedValue, true)}
                     {memoRow(`${row.accountId}-used`, "Used in production", used, true)}
-                    {row.consumedValue != null && (
-                      <>
-                        {memoRow(
-                          `${row.accountId}-consumed`,
-                          "Consumed (opening + purchases − stock)",
-                          row.consumedValue,
-                          true,
-                        )}
-                        {memoRow(
-                          `${row.accountId}-consumed-opening`,
-                          "Opening stock",
-                          row.consumedOpening ?? 0,
-                          false,
-                          true,
-                        )}
-                        {memoRow(
-                          `${row.accountId}-consumed-closing`,
-                          "Closing stock",
-                          row.consumedClosing ?? 0,
-                          false,
-                          true,
-                        )}
-                      </>
-                    )}
                     {showStock && hasStock && memoRow(`${row.accountId}-stock`, "In stock", stockTotal, true)}
                     {tags.map((tag) =>
                       memoRow(`${row.accountId}-tag-${tag.name}`, tag.name, tag.value, false, true),
@@ -1428,6 +1406,41 @@ export default function TrialBalancePage({ section = "reports" }: { section?: Re
             </tfoot>
           )}
         </table>
+        {tb?.materials && (
+          <div style={{ marginTop: 20 }}>
+            <h3 style={{ margin: "0 0 6px" }}>Material summary</h3>
+            <table>
+              <thead>
+                <tr>
+                  <th>Heading</th>
+                  <th className="num">Amount</th>
+                  <th className="num">Dr/Cr</th>
+                </tr>
+              </thead>
+              <tbody>
+                {(
+                  [
+                    ["Raw Material Purchase (per invoices)", tb.materials.rawPurchase, false],
+                    ["Packing Material Purchase (per invoices)", tb.materials.packingPurchase, false],
+                    ["Raw Material Consumed", tb.materials.rawConsumed, true],
+                    ["Packing Material Consumed", tb.materials.packingConsumed, true],
+                  ] as Array<[string, number, boolean]>
+                ).map(([label, value, bold]) => (
+                  <tr key={label} className={bold ? "total" : undefined}>
+                    <td>{label}</td>
+                    <td className="num">{moneySide(value, "Dr")}</td>
+                    <td className="num">Dr</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            <p style={{ opacity: 0.7, fontSize: 12, marginBottom: 0 }}>
+              Informational only, not part of the trial balance totals. Purchases come from the
+              purchase-invoice lines (each line keeps its own price); consumption comes from the
+              production and packing entries in the order they were consumed.
+            </p>
+          </div>
+        )}
         {tb && showBalances && visibleTbRows.some((row) => row.tagBreakdown?.length) && (
           <p style={{ opacity: 0.7, fontSize: 12, marginBottom: 0 }}>
             Inventory tags are memo lines: stock valued at current unit cost, with tag

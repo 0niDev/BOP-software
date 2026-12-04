@@ -21,11 +21,22 @@ import { layoutTrialBalance } from "./trialBalanceLayout.js";
 import type { PlFaceLine } from "./plFace.js";
 import { bsFaceLines, type BsFace } from "./bsFace.js";
 
+/** Informational material figures shown beside the trial balance; never in its totals. */
+export interface MaterialSummary {
+  /** Purchase-invoice line totals for the period, split by item type. */
+  rawPurchase: number;
+  packingPurchase: number;
+  /** What the production/packing consumption entries used, at their own cost. */
+  rawConsumed: number;
+  packingConsumed: number;
+}
+
 export interface TrialBalanceResult {
   rows: TrialBalanceRow[];
   totalDebit: number;
   totalCredit: number;
   balanced: boolean;
+  materials: MaterialSummary;
 }
 
 /**
@@ -261,6 +272,12 @@ export class ReportService {
     to: string | null = null,
   ): Promise<TrialBalanceResult> {
     await this.attachInventoryTags(rows, from, to);
+    const materials = await this.materialSummary(from, to);
+    for (const row of rows) {
+      const itemType = INVENTORY_ITEM_TYPE_BY_CODE[row.accountCode];
+      if (itemType === "RAW_MATERIAL") row.purchasedValue = materials.rawPurchase;
+      if (itemType === "PACKING_MATERIAL") row.purchasedValue = materials.packingPurchase;
+    }
     const totalDebit = rows.reduce((acc, r) => acc.plus(r.closingDebit), new Decimal(0));
     const totalCredit = rows.reduce((acc, r) => acc.plus(r.closingCredit), new Decimal(0));
     return {
@@ -268,7 +285,53 @@ export class ReportService {
       totalDebit: toStorage(totalDebit),
       totalCredit: toStorage(totalCredit),
       balanced: totalDebit.minus(totalCredit).abs().lessThan(new Decimal("0.01")),
+      materials,
     };
+  }
+
+  /**
+   * Material purchases and consumption for the report period. Purchases come
+   * straight from the purchase-invoice lines (each line keeps its own price, so
+   * a mid-month price change cannot be flattened); consumption comes from the
+   * production/packing consumption entries, each at the unit cost it was posted
+   * at. Informational only: the trial balance keeps its ledger totals.
+   */
+  private async materialSummary(
+    from: string | null,
+    to: string | null,
+  ): Promise<MaterialSummary> {
+    const [purchases, consumed] = await Promise.all([
+      this.materialPurchases(from, to),
+      this.orderConsumption(from, to),
+    ]);
+    return {
+      rawPurchase: purchases.get("RAW_MATERIAL") ?? 0,
+      packingPurchase: purchases.get("PACKING_MATERIAL") ?? 0,
+      rawConsumed: consumed.rawMaterials,
+      packingConsumed: consumed.packingMaterials,
+    };
+  }
+
+  /** Purchase-invoice line totals by item type for the period. */
+  private async materialPurchases(
+    from: string | null,
+    to: string | null,
+  ): Promise<Map<string, number>> {
+    const rows = await this.db.all<{ item_type: string; value: number }>(
+      `SELECT i.item_type, ROUND(SUM(pii.line_total), 2) value
+         FROM purchase_invoice_items pii
+         JOIN purchase_invoices pi ON pi.id = pii.invoice_id
+         JOIN items i ON i.id = pii.item_id
+        WHERE pi.company_id = ?
+          AND COALESCE(pi.status, '') <> 'CANCELLED'
+          AND (? IS NULL OR date(pi.invoice_date) >= date(?))
+          AND (? IS NULL OR date(pi.invoice_date) <= date(?))
+        GROUP BY i.item_type`,
+      [this.companyId, from, from, to, to],
+    );
+    const map = new Map<string, number>();
+    for (const row of rows) map.set(row.item_type, toStorage(round2(Number(row.value ?? 0))));
+    return map;
   }
 
   /**
@@ -1619,12 +1682,34 @@ export class ReportService {
     if (row.soldValue != null) {
       return [line("↳ Sold FG (per invoices)", row.soldValue)];
     }
+    const lines: string[] = [];
+    if (row.purchasedValue != null) {
+      lines.push(line("↳ Purchases (per invoices)", row.purchasedValue));
+    }
     const tags = row.tagBreakdown ?? [];
-    if (tags.length === 0) return [];
+    if (tags.length === 0) return lines;
     const stock = tags.reduce((total, tag) => total.plus(tag.value), new Decimal(0));
     return [
+      ...lines,
       ...tags.map((tag) => line(`↳ ${tag.name}`, tag.value)),
       line("Difference (stock - GL)", toStorage(stock.minus(row.closingDebit))),
+    ];
+  }
+
+  /** Informational material block appended after the trial-balance totals. */
+  private materialSummaryCsvLines(
+    materials: MaterialSummary,
+    escape: (value: string) => string,
+  ): string[] {
+    const line = (label: string, value: number): string =>
+      ["", escape(label), "", "", "", "", "", "", value.toFixed(2)].join(",");
+    return [
+      "",
+      ["", escape("MATERIAL SUMMARY (INFORMATIONAL)"), ...Array(7).fill("")].join(","),
+      line("Raw Material Purchase (per invoices)", materials.rawPurchase),
+      line("Packing Material Purchase (per invoices)", materials.packingPurchase),
+      line("Raw Material Consumed", materials.rawConsumed),
+      line("Packing Material Consumed", materials.packingConsumed),
     ];
   }
 
@@ -1650,7 +1735,7 @@ export class ReportService {
    * period and closing columns an accountant expects.
    */
   async trialBalanceCsv(opts: DateRangeOptions = {}): Promise<string> {
-    const { rows, totalDebit, totalCredit } = await this.trialBalance(opts);
+    const { rows, totalDebit, totalCredit, materials } = await this.trialBalance(opts);
     const escape = csvEscape;
     const lines = [
       "Account Code,Account Name,Type,Opening Debit,Opening Credit,Debit,Credit,Closing Debit,Closing Credit",
@@ -1684,6 +1769,7 @@ export class ReportService {
         lines.push(...this.inventoryMemoCsv(row, (text) => escape(`  ${text}`)));
       }
     }
+    lines.push(...this.materialSummaryCsvLines(materials, escape));
     lines.push(
       ["", "", "TOTAL", "", "", "", "", totalDebit.toFixed(2), totalCredit.toFixed(2)].join(
         ",",
@@ -1715,7 +1801,7 @@ export class ReportService {
     // --- Trial balance -------------------------------------------------
     // Laid out like the CoA page: type sections in CoA order, sub-accounts
     // indented under their parent, and a closing subtotal per section.
-    const { rows, totalDebit, totalCredit } = await this.trialBalance(opts);
+    const { rows, totalDebit, totalCredit, materials } = await this.trialBalance(opts);
     lines.push(`Trial Balance (${csvEscape(periodLabel)})`);
     lines.push(
       "Account Code,Account Name,Type,Opening Debit,Opening Credit,Debit,Credit,Closing Debit,Closing Credit",
@@ -1761,6 +1847,7 @@ export class ReportService {
         ].join(","),
       );
     }
+    lines.push(...this.materialSummaryCsvLines(materials, csvEscape));
     lines.push(
       ["", "", "TOTAL", "", "", "", "", totalDebit.toFixed(2), totalCredit.toFixed(2)].join(","),
     );

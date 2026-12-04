@@ -500,6 +500,8 @@ export interface TrialBalanceRow {
   /** Finished goods only: value of what the sales invoices sold, as billed. */
   soldValue?: number;
   usedValue?: number;
+  /** Raw/packing: purchases for the period from the purchase-invoice lines. */
+  purchasedValue?: number;
   /** Raw/packing: periodic consumption (opening + purchases − stock), today only. */
   consumedValue?: number;
   /** Raw/packing: the stock the consumption starts from. */
@@ -514,6 +516,12 @@ export interface TrialBalance {
   totalDebit: number;
   totalCredit: number;
   balanced: boolean;
+  materials: {
+    rawPurchase: number;
+    packingPurchase: number;
+    rawConsumed: number;
+    packingConsumed: number;
+  };
 }
 
 export interface ProfitAndLoss {

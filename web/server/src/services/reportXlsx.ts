@@ -1496,7 +1496,6 @@ export class ReportXlsx {
           const stock = tags.reduce((total, tag) => total + tag.value, 0);
           const sold = row.soldValue;
           const used = row.usedValue;
-          const consumed = row.consumedValue;
           // Finished goods: the account should equal sold + still-on-shelf.
           const expectedInStock = sold == null ? row.closingDebit : row.closingDebit - sold;
           return [
@@ -1521,14 +1520,10 @@ export class ReportXlsx {
               ? [memo("↳ Sold FG (per invoices)", sold)]
               : used != null
                 ? [
-                    memo("↳ Used in production", used),
-                    ...(consumed != null
-                      ? [
-                          memo("↳ Consumed (opening + purchases − stock)", consumed),
-                          memo("Opening stock", row.consumedOpening ?? 0, 1),
-                          memo("Closing stock", row.consumedClosing ?? 0, 1),
-                        ]
+                    ...(row.purchasedValue != null
+                      ? [memo("↳ Purchases (per invoices)", row.purchasedValue)]
                       : []),
+                    memo("↳ Used in production", used),
                     ...(showStock && tags.length > 0 ? [memo("↳ In stock", stock)] : []),
                     ...tags.map((tag): Cell[] => memo(`· ${tag.name}`, tag.value, 1)),
                   ]
@@ -1579,6 +1574,33 @@ export class ReportXlsx {
         text("Balanced", TOTAL),
         text(report.balanced ? "YES" : "NO", TOTAL),
         ...(report.balanced ? [] : [text("Debits and credits differ — investigate", MUTED)]),
+      ],
+      [],
+      [text("MATERIAL SUMMARY (INFORMATIONAL)", SECTION)],
+      ...(
+        [
+          ["Raw Material Purchase (per invoices)", report.materials.rawPurchase, false],
+          ["Packing Material Purchase (per invoices)", report.materials.packingPurchase, false],
+          ["Raw Material Consumed", report.materials.rawConsumed, true],
+          ["Packing Material Consumed", report.materials.packingConsumed, true],
+        ] as Array<[string, number, boolean]>
+      ).map(([label, value, bold]): Cell[] => [
+        null,
+        text(label, bold ? { fontWeight: "bold" } : MUTED),
+        null,
+        null,
+        null,
+        null,
+        null,
+        money(value, MUTED),
+        null,
+      ]),
+      [
+        null,
+        text(
+          "Purchases from invoice lines; consumption from production/packing entries. Not included in the totals above.",
+          MUTED,
+        ),
       ],
     ];
 
