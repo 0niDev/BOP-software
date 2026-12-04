@@ -1749,17 +1749,23 @@ export class ReportService {
     return { parties: [...parties.values()], grandTotal: toStorage(grandTotal) };
   }
 
-  /** Cash book: every posted movement on the Cash in Hand account. */
+  /**
+   * Cash book: every posted movement on the cash accounts — Cash in Hand and
+   * every cash account beneath it (head office, mills, any added later), on one
+   * date-ordered running balance. Bank accounts are not cash and stay out.
+   */
   async cashBook(from?: string, to?: string): Promise<LedgerEntry[]> {
+    const accountIds = await this.cashAccountIds();
+    if (accountIds.length === 0) return [];
+    const marks = accountIds.map(() => "?").join(", ");
     let sql = `
       SELECT je.entry_date AS date, je.voucher_number, je.voucher_type,
              COALESCE(jel.description, je.narration) AS description,
              jel.debit, jel.credit
       FROM journal_entry_lines jel
       JOIN journal_entries je ON je.id = jel.journal_entry_id
-      JOIN accounts a ON a.id = jel.account_id
-      WHERE a.account_code = '1000' AND je.is_posted = 1`;
-    const params: Array<string | number> = [];
+      WHERE jel.account_id IN (${marks}) AND je.is_posted = 1`;
+    const params: Array<string | number> = [...accountIds];
     if (from) {
       sql += " AND je.entry_date >= ?";
       params.push(from);
@@ -1768,8 +1774,33 @@ export class ReportService {
       sql += " AND je.entry_date <= ?";
       params.push(to);
     }
-    sql += " ORDER BY je.entry_date, je.id";
+    sql += " ORDER BY je.entry_date, je.id, jel.id";
     return this.withRunningBalance(await this.db.all<Row>(sql, params));
+  }
+
+  /** Cash in Hand plus every cash account nested under it, at any depth. */
+  private async cashAccountIds(): Promise<number[]> {
+    const accounts = await new AccountRepository(this.db).listForCompany(this.companyId, false);
+    const byId = new Map(accounts.map((account) => [account.id, account]));
+    const root = accounts.find(
+      (account) => account.account_code === SystemAccountCodes.CASH_IN_HAND,
+    );
+    if (!root) return [];
+    const childrenByParent = new Map<number, number[]>();
+    for (const account of accounts) {
+      const parentId = account.parent_account_id;
+      if (parentId == null || !byId.has(parentId)) continue;
+      childrenByParent.set(parentId, [...(childrenByParent.get(parentId) ?? []), account.id]);
+    }
+    const ids: number[] = [];
+    const collect = (id: number): void => {
+      // Guard a mis-parented cycle rather than recursing forever.
+      if (ids.includes(id)) return;
+      ids.push(id);
+      for (const child of childrenByParent.get(id) ?? []) collect(child);
+    };
+    collect(root.id);
+    return ids;
   }
 
   /**

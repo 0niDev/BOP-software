@@ -236,6 +236,43 @@ describe("ReportService", () => {
     expect(entry.balance).toBe(750);
   });
 
+  it("reads cash held in sub-accounts of Cash in Hand, and only cash", async () => {
+    const accounts = new AccountService(ctx.db);
+    const accounting = new AccountingService(ctx.db);
+    const cash = await accountId(ctx.db, "1000");
+    const mill = await accounts.create({
+      accountCode: "15810002",
+      accountName: "Cash at Mills",
+      accountType: "ASSET",
+      parentAccountId: cash,
+    });
+
+    await accounting.postJournalEntry({
+      voucherType: "JOURNAL",
+      entryDate: "2026-10-10",
+      narration: "Supplier paid from the mill cash",
+      lines: [
+        { accountId: await accountId(ctx.db, "2000"), debit: 400 },
+        { accountId: mill.id, credit: 400 },
+      ],
+    });
+    // A bank movement is not cash and must not join the cash book.
+    await accounting.postJournalEntry({
+      voucherType: "JOURNAL",
+      entryDate: "2026-10-11",
+      narration: "Supplier paid from the bank",
+      lines: [
+        { accountId: await accountId(ctx.db, "2000"), debit: 900 },
+        { accountId: await accountId(ctx.db, "1010"), credit: 900 },
+      ],
+    });
+
+    const book = await reports.cashBook();
+    expect(book).toHaveLength(1);
+    expect(book[0]!.credit).toBe(400);
+    expect(book[0]!.balance).toBe(-400);
+  });
+
   it("renders a trial balance CSV with opening/period/closing columns and totals", async () => {
     await seedActivity();
     const csv = await reports.trialBalanceCsv({ showZero: true });

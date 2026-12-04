@@ -1834,7 +1834,7 @@ export class ReportXlsx {
     const entries = await this.reports.cashBook(options.from ?? undefined, options.to ?? undefined);
     return {
       data: [
-        ...heading("Cash Book — Cash in Hand (1000)", periodLabel(options.from, options.to)),
+        ...heading("Cash Book — all cash accounts", periodLabel(options.from, options.to)),
         ledgerHeaderRow(),
         ...ledgerRows(entries),
         ...ledgerFooter(entries),

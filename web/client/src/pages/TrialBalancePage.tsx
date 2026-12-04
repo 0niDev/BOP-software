@@ -1954,7 +1954,7 @@ export default function TrialBalancePage({ section = "reports" }: { section?: Re
 
       {showCash && (
       <div className="card" id="report-cash-book">
-        <h2>Cash Book (Cash in Hand — 1000)</h2>
+        <h2>Cash Book (all cash accounts)</h2>
         <div className="row" style={{ flexWrap: "wrap" }}>
           <div>
             <label>From</label>
