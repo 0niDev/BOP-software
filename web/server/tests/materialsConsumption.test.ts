@@ -47,6 +47,18 @@ afterEach(async () => {
   await ctx.db.close();
 });
 
+/** Attach `tagName` to an item, creating the tag when it is new. */
+async function tagItem(itemId: number, tagName: string): Promise<void> {
+  const found = await ctx.db.get<{ id: number }>(
+    "SELECT id FROM item_tags WHERE company_id = 1 AND name = ?",
+    [tagName],
+  );
+  const tagId =
+    found?.id ??
+    (await insertRow(ctx.db, "item_tags", { company_id: 1, name: tagName }));
+  await insertRow(ctx.db, "item_tag_links", { item_id: itemId, tag_id: tagId });
+}
+
 /** Buy raw material so it lands in stock and in account 1200. */
 async function buy(
   itemId: number,
@@ -583,5 +595,90 @@ describe("ReportService.materialsConsumption", () => {
     // Nothing left the store yet, so the period consumption is zero — but the
     // line is present, closing on the ledger balance at the end date.
     expect(tb.rows.find((row) => row.accountCode === "1200")?.consumedValue).toBe(0);
+  });
+});
+
+describe("ReportService.tagConsumption", () => {
+  it("lists raw material item by item instead of bucketing it as untagged", async () => {
+    const bottleId = await makeItem("PACK-2", "PET Bottle", "PACKING_MATERIAL");
+    // The raw item carries a tag, but its consumption is still reported
+    // item by item — raw material has no untagged bucket.
+    await tagItem(rawItemId, "powder");
+    await tagItem(bottleId, "bottle");
+    await consumeOrder("production", rawItemId, "2026-11-10", 4, 50, "PO-00030");
+    await consumeOrder("packing", bottleId, "2026-11-11", 10, 5, "PCO-00030");
+    // A packing material with no tag: its whole consumption is untagged.
+    await consumeOrder("packing", packingItemId, "2026-11-12", 2, 25, "PCO-00031");
+
+    const result = await reports.tagConsumption("2026-11-01", "2026-11-30");
+    const powder = result.rows.find((row) => row.tag === "powder");
+    expect(powder?.rawMaterials).toBe(200);
+    expect(powder?.packingMaterials).toBe(0);
+    expect(powder?.rawQuantity).toBe(4);
+    expect(powder?.total).toBe(200);
+
+    const bottle = result.rows.find((row) => row.tag === "bottle");
+    expect(bottle?.rawMaterials).toBe(0);
+    expect(bottle?.packingMaterials).toBe(50);
+    expect(bottle?.packingQuantity).toBe(10);
+    expect(bottle?.total).toBe(50);
+
+    // Every raw item consumed is its own line, with its own quantity and value.
+    expect(result.rawMaterials).toEqual([
+      { itemId: rawItemId, itemName: "Test Raw Material", quantity: 4, value: 200 },
+    ]);
+
+    // Only packing material can be untagged; the raw item is not in here.
+    expect(result.untaggedPackingMaterials).toEqual([
+      { itemId: packingItemId, itemName: "Test Packing Box", quantity: 2, value: 50 },
+    ]);
+
+    expect(result.total.total).toBe(300);
+    expect(result.total.rawMaterials).toBe(200);
+    expect(result.total.packingMaterials).toBe(100);
+  });
+
+  it("lists a tag that consumed nothing with a zero row", async () => {
+    await tagItem(packingItemId, "bentonite");
+
+    const result = await reports.tagConsumption("2026-11-01", "2026-11-30");
+    const empty = result.rows.find((row) => row.tag === "bentonite");
+    expect(empty).toMatchObject({
+      items: 0,
+      rawMaterials: 0,
+      packingMaterials: 0,
+      total: 0,
+    });
+  });
+
+  it("counts a multi-tagged item under each tag but once in the total", async () => {
+    await tagItem(rawItemId, "powder");
+    await tagItem(rawItemId, "bottle");
+    await consumeOrder("production", rawItemId, "2026-11-10", 4, 50, "PO-00032");
+
+    const result = await reports.tagConsumption("2026-11-01", "2026-11-30");
+    expect(result.rows.find((row) => row.tag === "powder")?.total).toBe(200);
+    expect(result.rows.find((row) => row.tag === "bottle")?.total).toBe(200);
+    expect(result.untaggedPackingMaterials).toEqual([]);
+    expect(result.rawMaterials).toHaveLength(1);
+    // The tag rows add up to 400; the period only consumed 200.
+    expect(result.total.total).toBe(200);
+  });
+
+  it("only counts the orders dated inside the period", async () => {
+    await tagItem(packingItemId, "bottle");
+    await consumeOrder("packing", packingItemId, "2026-11-20", 2, 25, "PCO-00032");
+
+    const early = await reports.tagConsumption("2026-11-01", "2026-11-10");
+    expect(early.total.total).toBe(0);
+    expect(early.rows.find((row) => row.tag === "bottle")?.total).toBe(0);
+    expect(early.rawMaterials).toEqual([]);
+    expect(early.untaggedPackingMaterials).toEqual([]);
+
+    const later = await reports.tagConsumption("2026-11-01", "2026-11-30");
+    expect(later.rows.find((row) => row.tag === "bottle")?.total).toBe(50);
+    expect(later.total.total).toBe(50);
+    // The item is tagged, so it is in the tag row, not the untagged list.
+    expect(later.untaggedPackingMaterials).toEqual([]);
   });
 });

@@ -879,6 +879,39 @@ export interface MaterialsConsumption {
   total: MaterialsConsumptionRow;
 }
 
+/** One tag's share of the material consumed in a period. */
+export interface TagConsumptionRow {
+  /** Tag name; null for the untagged bucket. */
+  tag: string | null;
+  items: number;
+  rawMaterials: number;
+  packingMaterials: number;
+  total: number;
+  rawQuantity: number;
+  packingQuantity: number;
+}
+
+/** One consumed item's quantity and value in the tag report. */
+export interface TagConsumptionItem {
+  itemId: number;
+  itemName: string;
+  quantity: number;
+  value: number;
+}
+
+export interface TagConsumption {
+  from: string | null;
+  to: string | null;
+  /** Every tag; an item with several tags counts under each one. */
+  rows: TagConsumptionRow[];
+  /** Every raw material consumed, item by item — never an untagged bucket. */
+  rawMaterials: TagConsumptionItem[];
+  /** Packing material with no tag: each item's own quantity and value. */
+  untaggedPackingMaterials: TagConsumptionItem[];
+  /** The period's whole consumption, each item counted once. */
+  total: TagConsumptionRow;
+}
+
 export interface UserRow {
   id: number;
   username: string;

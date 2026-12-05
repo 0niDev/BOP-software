@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { api, ApiError } from "../api";
 import { money } from "../lib/format";
 import { usePageVisible } from "../lib/pageVisibility";
-import type { MaterialsConsumption } from "../types";
+import type { MaterialsConsumption, TagConsumption } from "../types";
 
 const LABEL: Record<string, string> = {
   RAW_MATERIAL: "Raw materials",
@@ -30,12 +30,14 @@ export default function MaterialsConsumptionPage() {
   const [from, setFrom] = useState(CONSUMPTION_START);
   const [to, setTo] = useState("");
   const [report, setReport] = useState<MaterialsConsumption | null>(null);
+  const [tagReport, setTagReport] = useState<TagConsumption | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [includeOpening, setIncludeOpening] = useState(false);
-  // Which formula the page is showing: the periodic balance one, or what the
-  // production and packing orders actually consumed.
-  const [basis, setBasis] = useState<"periodic" | "consumption">("periodic");
+  // Which formula the page is showing: the periodic balance one, what the
+  // production and packing orders actually consumed, or that consumption
+  // grouped by item tag.
+  const [basis, setBasis] = useState<"periodic" | "consumption" | "tag">("periodic");
 
   const pageVisible = usePageVisible();
 
@@ -60,9 +62,49 @@ export default function MaterialsConsumptionPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [from, to, pageVisible]);
 
+  // The tag breakdown is loaded only when its tab is open.
+  useEffect(() => {
+    if (basis !== "tag") return;
+    let cancelled = false;
+    setBusy(true);
+    setError(null);
+    api
+      .consumptionByTag(from || undefined, to || undefined)
+      .then((result) => {
+        if (!cancelled) setTagReport(result);
+      })
+      .catch((err) => {
+        if (!cancelled) setError(message(err, "Failed to load the consumption by tag."));
+      })
+      .finally(() => {
+        if (!cancelled) setBusy(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [basis, from, to, pageVisible]);
+
   const rows = report?.rows ?? [];
   const total = report?.total;
   const closesOnCount = report != null && report.to === null;
+
+  const tagRows = tagReport?.rows ?? [];
+  const tagTotal = tagReport?.total;
+  const rawItems = tagReport?.rawMaterials ?? [];
+  const untaggedPacking = tagReport?.untaggedPackingMaterials ?? [];
+  const untaggedPackingTotal = untaggedPacking.reduce(
+    (acc, item) => ({ quantity: acc.quantity + item.quantity, value: acc.value + item.value }),
+    { quantity: 0, value: 0 },
+  );
+  // Tag rows overlap when an item carries more than one tag, so they can add
+  // up to more than the period's whole consumption.
+  const sharedTags =
+    tagTotal != null &&
+    Math.abs(
+      tagRows.reduce((sum, row) => sum + row.total, 0) +
+        untaggedPackingTotal.value -
+        tagTotal.total,
+    ) >= 0.01;
 
   const consumedOf = (row: MaterialsConsumption["rows"][number]): number =>
     includeOpening ? row.consumed : row.consumed - row.opening;
@@ -76,6 +118,7 @@ export default function MaterialsConsumptionPage() {
             [
               ["periodic", "Periodic (books)"],
               ["consumption", "Order consumption"],
+              ["tag", "By tag"],
             ] as const
           ).map(([value, label]) => (
             <button
@@ -110,20 +153,33 @@ export default function MaterialsConsumptionPage() {
             onChange={(event) => setTo(event.target.value)}
           />
         </div>
-        <div>
-          <label htmlFor="consumption-opening" style={{ display: "block" }}>
-            <input
-              id="consumption-opening"
-              type="checkbox"
-              checked={includeOpening}
-              onChange={(event) => setIncludeOpening(event.target.checked)}
-            />{" "}
-            Include opening stock
-          </label>
-        </div>
+        {basis === "periodic" && (
+          <div>
+            <label htmlFor="consumption-opening" style={{ display: "block" }}>
+              <input
+                id="consumption-opening"
+                type="checkbox"
+                checked={includeOpening}
+                onChange={(event) => setIncludeOpening(event.target.checked)}
+              />{" "}
+              Include opening stock
+            </label>
+          </div>
+        )}
       </div>
       <p style={{ marginTop: 4 }}>
-        {basis === "periodic" ? (
+        {basis === "tag" ? (
+          <>
+            Consumption grouped by item tag: what the production and packing orders dated in this
+            period took off the shelf, valued line by line at the price each line was costed at.
+            Raw material is listed item by item with the quantity and value each item consumed — it
+            has no untagged bucket. Packing material is grouped by the tags its items carry today,
+            so retagging an item moves its whole period consumption to the new tag; packing
+            material with no tag is listed item by item under untagged packing materials. An item
+            carrying several tags is counted under each of them; <strong>Total</strong> counts it
+            once.
+          </>
+        ) : basis === "periodic" ? (
           <>
             {includeOpening ? "Opening + purchases" : "Purchases"} + other stock in + manufacturing
             edits − closing stock. <strong>Manufacturing edits</strong> carries the effect of a
@@ -146,7 +202,7 @@ export default function MaterialsConsumptionPage() {
         )}
       </p>
       {error && <div className="error">{error}</div>}
-      {busy && !report && <p>Loading…</p>}
+      {busy && (basis === "tag" ? !tagReport : !report) && <p>Loading…</p>}
       {report && basis === "consumption" && (
         <>
           <table>
@@ -179,6 +235,122 @@ export default function MaterialsConsumptionPage() {
           )}
           {total != null && total.orderValue === 0 && total.orderQty === 0 && (
             <p style={{ marginTop: 12 }}>No production or packing order in this period consumed material.</p>
+          )}
+        </>
+      )}
+      {tagReport && basis === "tag" && (
+        <>
+          <h3 style={{ marginTop: 8 }}>Consumption by tag</h3>
+          <table>
+            <thead>
+              <tr>
+                <th>Tag</th>
+                <th className="num">Items</th>
+                <th className="num">Raw materials (RM)</th>
+                <th className="num">Packing materials (PM)</th>
+                <th className="num">Total</th>
+                <th className="num">RM qty</th>
+                <th className="num">PM qty</th>
+              </tr>
+            </thead>
+            <tbody>
+              {tagRows.map((row) => (
+                <tr key={row.tag ?? "—"}>
+                  <td>{row.tag ?? "—"}</td>
+                  <td className="num">{row.items}</td>
+                  <td className="num">{money(row.rawMaterials)}</td>
+                  <td className="num">{money(row.packingMaterials)}</td>
+                  <td className="num">{money(row.total)}</td>
+                  <td className="num">{money(row.rawQuantity)}</td>
+                  <td className="num">{money(row.packingQuantity)}</td>
+                </tr>
+              ))}
+              {tagTotal && (
+                <tr style={{ fontWeight: 600 }}>
+                  <td>Total</td>
+                  <td className="num">{tagTotal.items}</td>
+                  <td className="num">{money(tagTotal.rawMaterials)}</td>
+                  <td className="num">{money(tagTotal.packingMaterials)}</td>
+                  <td className="num">{money(tagTotal.total)}</td>
+                  <td className="num">{money(tagTotal.rawQuantity)}</td>
+                  <td className="num">{money(tagTotal.packingQuantity)}</td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+          {sharedTags && (
+            <p style={{ marginTop: 12 }}>
+              Some items carry more than one tag, so the tag rows add up to more than the total.
+            </p>
+          )}
+          <p style={{ marginTop: 12 }}>
+            Tag rows cover tagged items only. Raw materials are listed item by item below, followed
+            by the packing materials that carry no tag.
+          </p>
+
+          <h3 style={{ marginTop: 18 }}>Raw materials consumed</h3>
+          {rawItems.length === 0 ? (
+            <p>No raw material was consumed in this period.</p>
+          ) : (
+            <table>
+              <thead>
+                <tr>
+                  <th>Item</th>
+                  <th className="num">Quantity consumed</th>
+                  <th className="num">Value consumed</th>
+                </tr>
+              </thead>
+              <tbody>
+                {rawItems.map((item) => (
+                  <tr key={item.itemId}>
+                    <td>{item.itemName}</td>
+                    <td className="num">{money(item.quantity)}</td>
+                    <td className="num">{money(item.value)}</td>
+                  </tr>
+                ))}
+                {tagTotal && (
+                  <tr style={{ fontWeight: 600 }}>
+                    <td>Total raw materials</td>
+                    <td className="num">{money(tagTotal.rawQuantity)}</td>
+                    <td className="num">{money(tagTotal.rawMaterials)}</td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          )}
+
+          <h3 style={{ marginTop: 18 }}>Untagged packing materials</h3>
+          {untaggedPacking.length === 0 ? (
+            <p>Every packing material consumed in this period carries a tag.</p>
+          ) : (
+            <table>
+              <thead>
+                <tr>
+                  <th>Item</th>
+                  <th className="num">Quantity consumed</th>
+                  <th className="num">Value consumed</th>
+                </tr>
+              </thead>
+              <tbody>
+                {untaggedPacking.map((item) => (
+                  <tr key={item.itemId}>
+                    <td>{item.itemName}</td>
+                    <td className="num">{money(item.quantity)}</td>
+                    <td className="num">{money(item.value)}</td>
+                  </tr>
+                ))}
+                <tr style={{ fontWeight: 600 }}>
+                  <td>Total untagged packing materials</td>
+                  <td className="num">{money(untaggedPackingTotal.quantity)}</td>
+                  <td className="num">{money(untaggedPackingTotal.value)}</td>
+                </tr>
+              </tbody>
+            </table>
+          )}
+          {tagTotal && tagTotal.items === 0 && (
+            <p style={{ marginTop: 12 }}>
+              No production or packing order in this period consumed material.
+            </p>
           )}
         </>
       )}

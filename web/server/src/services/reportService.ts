@@ -10,6 +10,7 @@ import {
 import { Decimal, round2, sideOf, toStorage } from "../domain/money.js";
 import { NotFoundError } from "../domain/errors.js";
 import { AccountRepository, type AccountRow } from "../repositories/accountRepository.js";
+import { ItemTagRepository } from "../repositories/itemTagRepository.js";
 import { PartyRepository, type PartyRow } from "../repositories/partyRepository.js";
 import { SystemAccountResolver } from "../repositories/systemAccounts.js";
 import {
@@ -133,6 +134,55 @@ export interface OrderConsumptionValue {
   orderCount: number;
   /** Quantity consumed from batches carrying no cost, so `total` understates it. */
   unpricedQuantity: number;
+}
+
+/**
+ * One tag's share of the material consumed in a period, valued at the unit
+ * cost each consumption row was posted at (the same figure the order
+ * consumption tab shows).
+ */
+export interface TagConsumptionRow {
+  /** The tag name; null for the bucket holding every untagged item. */
+  tag: string | null;
+  /** Items that consumed material in the period under this tag. */
+  items: number;
+  /** Raw material consumed, at each line's posted unit cost. */
+  rawMaterials: number;
+  /** Packing material consumed, on the same basis. */
+  packingMaterials: number;
+  /** Raw + packing. */
+  total: number;
+  rawQuantity: number;
+  packingQuantity: number;
+}
+
+/** One consumed item, with the quantity and value the period drew from it. */
+export interface TagConsumptionItem {
+  itemId: number;
+  itemName: string;
+  quantity: number;
+  value: number;
+}
+
+export interface TagConsumptionResult {
+  from: string | null;
+  to: string | null;
+  /**
+   * Every tag of the company, biggest consumption first. An item carrying
+   * several tags is counted under each of them, so these rows can add up to
+   * more than `total`.
+   */
+  rows: TagConsumptionRow[];
+  /**
+   * Raw material is reported item by item — there is no untagged bucket for
+   * it — so every raw material consumed in the period is listed here with its
+   * own quantity and value, tagged or not.
+   */
+  rawMaterials: TagConsumptionItem[];
+  /** Packing materials no tag points at: each item's own quantity and value. */
+  untaggedPackingMaterials: TagConsumptionItem[];
+  /** The period's whole consumption, so no item is counted twice. */
+  total: TagConsumptionRow;
 }
 
 /** One party's ledger with its closing balance, for the all-parties report. */
@@ -1151,6 +1201,164 @@ export class ReportService {
       packingQuantity: toStorage(round2(packing?.qty ?? 0)),
       orderCount: (raw?.orders ?? 0) + (packing?.orders ?? 0),
       unpricedQuantity: toStorage(round2((raw?.unpricedQty ?? 0) + (packing?.unpricedQty ?? 0))),
+    };
+  }
+
+  /**
+   * Consumption in a period grouped by item tag: what the production and
+   * packing orders dated inside it drew from the store, split into raw
+   * material and packing material, and bucketed by the tags the consumed
+   * items carry today. Membership is the current assignment, not the one the
+   * item had on the order date, so retagging an item moves its whole period
+   * consumption to the new tag.
+   *
+   * Raw material is never bucketed as untagged: it is returned item by item,
+   * so the report shows how much of each raw item was consumed and what it was
+   * worth. Packing material with no tag is returned item by item in
+   * `untaggedPackingMaterials`, which is the whole of its value. An item with
+   * several tags is counted under each, which is why the tag rows can add up
+   * to more than `total`; `total` is computed from the consumption lines
+   * instead of from the rows.
+   */
+  async tagConsumption(
+    from?: string | null,
+    to?: string | null,
+  ): Promise<TagConsumptionResult> {
+    const start =
+      from && from > CONSUMPTION_CUTOVER_DATE ? from : CONSUMPTION_CUTOVER_DATE;
+    const end = to || null;
+    const blank = (tag: string | null): TagConsumptionRow => ({
+      tag,
+      items: 0,
+      rawMaterials: 0,
+      packingMaterials: 0,
+      total: 0,
+      rawQuantity: 0,
+      packingQuantity: 0,
+    });
+
+    const tags = new ItemTagRepository(this.db);
+    const allTags = await tags.list(this.companyId);
+    const rows = new Map<string, TagConsumptionRow>();
+    for (const tag of allTags) rows.set(tag.name, blank(tag.name));
+    const total = blank(null);
+    const rawMaterials: TagConsumptionItem[] = [];
+    const untaggedPackingMaterials: TagConsumptionItem[] = [];
+    // A window that closes before the books begin has nothing to report.
+    if (end !== null && end < CONSUMPTION_CUTOVER_DATE) {
+      return {
+        from: start,
+        to: end,
+        rows: [...rows.values()],
+        rawMaterials,
+        untaggedPackingMaterials,
+        total,
+      };
+    }
+
+    // Per item, so the tag grouping happens in one place and a shared item is
+    // never multiplied by the join itself.
+    const consumed = await this.db.all<{
+      item_id: number;
+      item_name: string;
+      item_type: string;
+      qty: number;
+      value: number;
+    }>(
+      `SELECT c.component_item_id item_id, i.item_name, i.item_type,
+              ROUND(SUM(c.quantity_consumed), 4) qty,
+              ROUND(SUM(c.quantity_consumed * c.unit_cost), 2) value
+         FROM (
+           SELECT po.id AS order_id, po.manufacturing_date, pc.component_item_id,
+                  pc.quantity_consumed, pc.unit_cost
+             FROM production_consumption pc
+             JOIN production_orders po ON po.id = pc.production_order_id
+            WHERE po.company_id = ?
+           UNION ALL
+           SELECT pk.id, pk.manufacturing_date, kc.component_item_id,
+                  kc.quantity_consumed, kc.unit_cost
+             FROM packing_consumption kc
+             JOIN packing_orders pk ON pk.id = kc.packing_order_id
+            WHERE pk.company_id = ?
+         ) c
+         JOIN items i ON i.id = c.component_item_id
+        WHERE i.company_id = ?
+          AND c.manufacturing_date >= ?
+          AND (? IS NULL OR c.manufacturing_date <= ?)
+          AND i.item_type IN ('RAW_MATERIAL', 'PACKING_MATERIAL')
+        GROUP BY i.id`,
+      [this.companyId, this.companyId, this.companyId, start, end, end],
+    );
+
+    const namesById = new Map(allTags.map((tag) => [tag.id, tag.name]));
+    const tagsByItem = new Map<number, string[]>();
+    for (const link of await tags.listLinks(this.companyId)) {
+      const name = namesById.get(link.tag_id);
+      if (!name) continue;
+      const names = tagsByItem.get(link.item_id) ?? [];
+      names.push(name);
+      tagsByItem.set(link.item_id, names);
+    }
+
+    const add = (row: TagConsumptionRow, itemType: string, qty: number, value: number) => {
+      row.items += 1;
+      if (itemType === "RAW_MATERIAL") {
+        row.rawMaterials += value;
+        row.rawQuantity += qty;
+      } else {
+        row.packingMaterials += value;
+        row.packingQuantity += qty;
+      }
+      row.total += value;
+    };
+
+    for (const item of consumed) {
+      const qty = Number(item.qty ?? 0);
+      const value = Number(item.value ?? 0);
+      const line: TagConsumptionItem = {
+        itemId: item.item_id,
+        itemName: item.item_name,
+        quantity: toStorage(round2(qty)),
+        value: toStorage(round2(value)),
+      };
+      add(total, item.item_type, qty, value);
+      // Raw material is reported item by item, never as an untagged bucket.
+      if (item.item_type === "RAW_MATERIAL") rawMaterials.push(line);
+      const names = tagsByItem.get(item.item_id) ?? [];
+      if (names.length === 0) {
+        if (item.item_type === "PACKING_MATERIAL") untaggedPackingMaterials.push(line);
+        continue;
+      }
+      for (const name of names) {
+        const row = rows.get(name);
+        if (row) add(row, item.item_type, qty, value);
+      }
+    }
+
+    const byValue = (a: TagConsumptionItem, b: TagConsumptionItem): number =>
+      b.value - a.value || a.itemName.localeCompare(b.itemName);
+    rawMaterials.sort(byValue);
+    untaggedPackingMaterials.sort(byValue);
+
+    const finish = (row: TagConsumptionRow): TagConsumptionRow => ({
+      tag: row.tag,
+      items: row.items,
+      rawMaterials: toStorage(round2(row.rawMaterials)),
+      packingMaterials: toStorage(round2(row.packingMaterials)),
+      total: toStorage(round2(row.total)),
+      rawQuantity: toStorage(round2(row.rawQuantity)),
+      packingQuantity: toStorage(round2(row.packingQuantity)),
+    });
+
+    return {
+      from: start,
+      to: end,
+      rows: [...rows.values()]
+        .map(finish)
+        .sort((a, b) => b.total - a.total || (a.tag ?? "").localeCompare(b.tag ?? "")),
+      rawMaterials,
+      untaggedPackingMaterials,
+      total: finish(total),
     };
   }
 

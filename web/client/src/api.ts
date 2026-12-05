@@ -38,6 +38,7 @@ import type {
   ItemConsumption,
   ItemTag,
   MaterialsConsumption,
+  TagConsumption,
   OpeningBalanceChange,
   Party,  PartyBalance,
   PartyProductSales,
@@ -974,6 +975,14 @@ export const api = {
     if (to) params.set("to", to);
     const suffix = params.toString();
     return request<MaterialsConsumption>(`/api/reports/materials-consumption${suffix ? `?${suffix}` : ""}`);
+  },
+  /** Consumed material grouped by item tag (RM and PM), with an untagged bucket. */
+  consumptionByTag: (from?: string, to?: string) => {
+    const params = new URLSearchParams();
+    if (from) params.set("from", from);
+    if (to) params.set("to", to);
+    const suffix = params.toString();
+    return request<TagConsumption>(`/api/reports/consumption-by-tag${suffix ? `?${suffix}` : ""}`);
   },
   cashBook: (from?: string, to?: string) => {
     const params = new URLSearchParams();

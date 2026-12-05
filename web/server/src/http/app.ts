@@ -1677,6 +1677,12 @@ export function createApp(
     res.json(await reports.materialsConsumption(from, to));
   });
 
+  /** Consumed material grouped by item tag: RM and PM per tag, plus untagged. */
+  app.get("/api/reports/consumption-by-tag", requireAuth, async (req, res) => {
+    const { from, to } = dateRangeQuery(req);
+    res.json(await reports.tagConsumption(from, to));
+  });
+
   /** All five page reports from one trial-balance read (the page's load path). */
   app.get("/api/reports/all", requireAuth, async (req, res) => {
     const { from, to } = dateRangeQuery(req);
