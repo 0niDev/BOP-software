@@ -723,6 +723,30 @@ describe("ReportService", () => {
     expect(report.reconciliation.outTotal).toBe(400);
   });
 
+  it("nets a reversed manual voucher out of the parties paid", async () => {
+    const accounting = new AccountingService(ctx.db);
+    const cashId = await accountId(ctx.db, "1000");
+    const expenseId = await accountId(ctx.db, "6000");
+    const created = await accounting.createManualJournal({
+      entryDate: "2026-10-20",
+      narration: "Paid supplier",
+      lines: [
+        { accountId: expenseId, partyId: ctx.ids.supplierId, debit: 500 },
+        { accountId: cashId, credit: 500 },
+      ],
+    });
+
+    const before = await reports.expenseReport("2026-10-01", "2026-10-31");
+    expect(before.partyPaymentsTotal).toBe(500);
+
+    await accounting.reverseManualJournal(created.id, { reversalDate: "2026-10-25" });
+
+    // The money went out and came straight back, so the party was not paid.
+    const after = await reports.expenseReport("2026-10-01", "2026-10-31");
+    expect(after.partyPayments).toEqual([]);
+    expect(after.partyPaymentsTotal).toBe(0);
+  });
+
   it("prints expense headings with a subtree subtotal", async () => {
     const parent = await accountId(ctx.db, "6000");
     const child = await insertRow(ctx.db, "accounts", {

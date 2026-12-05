@@ -2321,6 +2321,11 @@ export class ReportService {
    * Every party paid in the period — suppliers and customers alike. One
    * journal entry is one voucher; its party is the line's tag, else the
    * purchase invoice's supplier, else the expense/payment/receipt party.
+   *
+   * A manual voucher that was reversed is netted against its reversal (the
+   * reversal's reference is the original's voucher number), so a reversed
+   * payment disappears from the party's total instead of being counted out
+   * while the money that came back is ignored as an inflow.
    */
   private async partyPaymentRows(
     from?: string | null,
@@ -2334,10 +2339,14 @@ export class ReportService {
       id: number;
       voucher_number: string;
       entry_date: string;
+      reference_no: string | null;
+      is_manual: number;
       party_id: number | null;
       amount: number;
     }>(
-      `SELECT je.id, je.voucher_number, je.entry_date,
+      `SELECT je.id, je.voucher_number, je.entry_date, je.reference_no,
+              CASE WHEN je.voucher_type = 'JOURNAL' AND je.source_table = 'journal_entries'
+                   THEN 1 ELSE 0 END AS is_manual,
               COALESCE(
                 (SELECT l.party_id FROM journal_entry_lines l
                   WHERE l.journal_entry_id = je.id AND l.party_id IS NOT NULL LIMIT 1),
@@ -2356,11 +2365,32 @@ export class ReportService {
           AND (? IS NULL OR je.entry_date >= ?)
           AND (? IS NULL OR je.entry_date <= ?)
         GROUP BY je.id
-       HAVING SUM(jel.credit - jel.debit) > 0.004
         ORDER BY je.entry_date, je.voucher_number`,
       [this.companyId, ...ids, from ?? null, from ?? null, to ?? null, to ?? null],
     );
     if (rows.length === 0) return [];
+
+    // Match each reversal to the manual voucher it points at, then fold its
+    // (negative) cash movement into that original. Both must fall inside the
+    // reported period: a reversal dated after it leaves the original showing,
+    // which is how the ledger read at that time.
+    const manualByVoucher = new Map(
+      rows
+        .filter((row) => Number(row.is_manual) === 1)
+        .map((row) => [String(row.voucher_number), row]),
+    );
+    const reversalIds = new Set<number>();
+    const reversedByOriginal = new Map<number, number>();
+    for (const row of rows) {
+      if (Number(row.is_manual) !== 1 || !row.reference_no) continue;
+      const original = manualByVoucher.get(String(row.reference_no));
+      if (!original || original.id === row.id) continue;
+      reversalIds.add(row.id);
+      reversedByOriginal.set(
+        original.id,
+        (reversedByOriginal.get(original.id) ?? 0) + Number(row.amount ?? 0),
+      );
+    }
 
     const partyIds = [...new Set(rows.map((row) => row.party_id).filter((id): id is number => id != null))];
     const parties = new Map<number, { name: string; type: PartyType }>();
@@ -2375,6 +2405,13 @@ export class ReportService {
 
     const byParty = new Map<number | null, ExpensePartyPayment>();
     for (const row of rows) {
+      if (reversalIds.has(row.id)) continue;
+      // A reversal can only reduce the payment it opposes; a fully reversed
+      // voucher nets to zero and drops out of the list altogether.
+      const amount = round2(
+        Number(row.amount ?? 0) + (reversedByOriginal.get(row.id) ?? 0),
+      ).toNumber();
+      if (amount <= 0.004) continue;
       const id = row.party_id ?? null;
       const party = id == null ? null : parties.get(id);
       const entry = byParty.get(id) ?? {
@@ -2384,7 +2421,7 @@ export class ReportService {
         amount: 0,
         vouchers: [],
       };
-      entry.amount = toStorage(round2(entry.amount + Number(row.amount ?? 0)));
+      entry.amount = toStorage(round2(entry.amount + amount));
       entry.vouchers.push(String(row.voucher_number ?? ""));
       byParty.set(id, entry);
     }
