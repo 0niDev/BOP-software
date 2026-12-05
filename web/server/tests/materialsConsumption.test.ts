@@ -187,6 +187,10 @@ describe("ReportService.materialsConsumption", () => {
     expect(tb.materials.packingConsumed).toBe(50);
     expect(tb.rows.find((row) => row.accountCode === "1200")?.purchasedValue).toBe(1200);
     expect(tb.rows.find((row) => row.accountCode === "1210")?.purchasedValue).toBe(100);
+    // The memo's consumed line is the order-consumption value, not the ledger's
+    // manufacturing credits: 4 × 50 for raw, 2 × 25 for packing.
+    expect(tb.rows.find((row) => row.accountCode === "1200")?.usedValue).toBe(200);
+    expect(tb.rows.find((row) => row.accountCode === "1210")?.usedValue).toBe(50);
   });
 
   it("counts a journal voucher posted to the inventory account as a purchase", async () => {

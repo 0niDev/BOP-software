@@ -1186,11 +1186,7 @@ export class ReportXlsx {
     ];
     for (const row of report.rows) {
       data.push([
-        text(
-          row.kind === "SUPPLIER_PAYMENT"
-            ? `Payment ${row.code} — ${row.name}`
-            : `(${row.code}) ${row.name}`,
-        ),
+        text(`${"  ".repeat(Math.max(row.level - 1, 0))}(${row.code}) ${row.name}`),
         ...row.monthly.map((value) => (value === 0 ? null : money(value))),
         money(row.amount),
       ]);
@@ -1202,6 +1198,34 @@ export class ReportXlsx {
         ...report.monthTotals.map((value) => (value === 0 ? null : money(value, TOTAL))),
         money(report.total, TOTAL),
       ],
+      [],
+      [text(`Paid to parties — ${money(report.partyPaymentsTotal)}`, HEADER), "", "", ""],
+      [
+        text("Party", HEADER),
+        text("Type", HEADER),
+        text("Vouchers", HEADER),
+        text("Amount", HEADER),
+      ],
+    );
+    for (const payment of report.partyPayments) {
+      data.push([
+        text(payment.name),
+        text(payment.partyType ?? ""),
+        text(payment.vouchers.join(", ")),
+        money(payment.amount),
+      ]);
+    }
+    data.push(
+      [],
+      [text("Cash & bank reconciliation", HEADER), "", "", ""],
+      [text("Source", HEADER), "", "", text("Money out", HEADER)],
+    );
+    for (const line of report.reconciliation.lines) {
+      data.push([text(line.label), "", "", money(line.amount)]);
+    }
+    data.push(
+      [text("Total money out", TOTAL), "", "", money(report.reconciliation.outTotal, TOTAL)],
+      [text("Money in over the same accounts"), "", "", money(report.reconciliation.inTotal)],
     );
     return {
       fileName: `expenses_${periodSlug(options.from, options.to)}.xlsx`,
@@ -1681,7 +1705,7 @@ export class ReportXlsx {
                     ...(row.purchasedValue != null
                       ? [memo("↳ Purchases (invoices + JVs)", row.purchasedValue)]
                       : []),
-                    memo("↳ Used in production", used),
+                    memo("↳ Consumed by orders", used),
                     ...(showStock && tags.length > 0 ? [memo("↳ In stock", stock)] : []),
                     ...tags.map((tag): Cell[] => memo(`· ${tag.name}`, tag.value, 1)),
                   ]

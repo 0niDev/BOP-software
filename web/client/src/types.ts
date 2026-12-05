@@ -666,7 +666,7 @@ export interface CustomerRecoveryResult {
 }
 
 /** What an expense-report line is: a ledger account, a COGS component or a supplier payment. */
-export type ExpenseReportRowKind = "ACCOUNT" | "COGS" | "SUPPLIER_PAYMENT";
+export type ExpenseReportRowKind = "ACCOUNT" | "COGS";
 
 export interface ExpenseReportRow {
   /** Unique row id: the account, the COGS source, or the payment voucher. */
@@ -686,6 +686,32 @@ export interface ExpenseReportRow {
   monthly: number[];
   debit: number;
   credit: number;
+  /** Parent chart account, for indenting the tree. */
+  parentAccountId: number | null;
+  /** A heading whose amount is the subtotal of the accounts beneath it. */
+  isHeading: boolean;
+}
+
+export interface ExpensePartyPayment {
+  partyId: number | null;
+  name: string;
+  partyType: PartyType | null;
+  amount: number;
+  vouchers: string[];
+}
+
+export interface ExpenseReconciliationLine {
+  source: string;
+  label: string;
+  amount: number;
+}
+
+export interface ExpenseReconciliation {
+  outTotal: number;
+  inTotal: number;
+  cashOut: number;
+  bankOut: number;
+  lines: ExpenseReconciliationLine[];
 }
 
 export interface ExpenseReportResult {
@@ -696,13 +722,17 @@ export interface ExpenseReportResult {
   /** Column headings: January … December. */
   months: string[];
   rows: ExpenseReportRow[];
-  /** Sum of every listed line, supplier payments included. */
+  /** Sum of the leaf expense lines; headings are not added twice. */
   total: number;
-  /** Each month's total across every listed line, January first. */
+  /** Each month's total across the leaf lines, January first. */
   monthTotals: number[];
   count: number;
-  /** How much of the total is cash paid to suppliers inside the period. */
-  supplierPayments: number;
+  /** Every party paid in the period, suppliers and customers alike. */
+  partyPayments: ExpensePartyPayment[];
+  /** Sum of `partyPayments`, kept out of `total`. */
+  partyPaymentsTotal: number;
+  /** Cash and bank movement, split by source. */
+  reconciliation: ExpenseReconciliation;
 }
 
 export interface LedgerEntry {

@@ -100,7 +100,12 @@ export interface TrialBalanceRow {
    * end, taken from the invoice lines. Memo only — never added to the totals.
    */
   soldValue?: number;
-  /** Inventory accounts carrying material into production: the consumed side. */
+  /**
+   * Raw/packing only: what the production and packing orders dated in the
+   * period consumed, valued line by line at the price each line was costed at.
+   * Memo only — the same order-consumption figure the materials consumption
+   * report and note 21 use.
+   */
   usedValue?: number;
   /**
    * Raw/packing only: purchases for the period — purchase-invoice lines, so each

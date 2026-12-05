@@ -237,9 +237,9 @@ export const EXPENSE_REPORT_MONTHS = [
 ] as const;
 
 /** Where an expense-report row comes from. */
-export type ExpenseReportRowKind = "ACCOUNT" | "COGS" | "SUPPLIER_PAYMENT";
+export type ExpenseReportRowKind = "ACCOUNT" | "COGS";
 
-/** One line of the expense report: a ledger account, a COGS component or a supplier payment. */
+/** One line of the expense report: a ledger account or a COGS component. */
 export interface ExpenseReportRow {
   /** Unique row id: the account, the COGS source, or the payment voucher. */
   key: string;
@@ -264,6 +264,39 @@ export interface ExpenseReportRow {
   monthly: number[];
   debit: number;
   credit: number;
+  /** Parent chart account, so the client can indent the tree. */
+  parentAccountId: number | null;
+  /** A heading whose amount is the subtotal of the accounts beneath it. */
+  isHeading: boolean;
+}
+
+/** One party paid during the period, and the vouchers that paid them. */
+export interface ExpensePartyPayment {
+  /** The party; `null` when no line or source could name one. */
+  partyId: number | null;
+  name: string;
+  partyType: PartyType | null;
+  amount: number;
+  /** Voucher numbers that made up the amount, in date order. */
+  vouchers: string[];
+}
+
+/** One source of money leaving the cash and bank accounts. */
+export interface ExpenseReconciliationLine {
+  source: string;
+  label: string;
+  amount: number;
+}
+
+/** Cash and bank movement in the period, split by what caused it. */
+export interface ExpenseReconciliation {
+  /** Every credit to a cash or bank account. */
+  outTotal: number;
+  /** Every debit to a cash or bank account (receipts, refunds, transfers in). */
+  inTotal: number;
+  cashOut: number;
+  bankOut: number;
+  lines: ExpenseReconciliationLine[];
 }
 
 /** Money spent in a period, taken from the expense accounts' trial-balance movement. */
@@ -275,14 +308,18 @@ export interface ExpenseReportResult {
   /** Column headings: January … December. */
   months: readonly string[];
   rows: ExpenseReportRow[];
-  /** Sum of every listed line (debit − credit), supplier payments included. */
+  /** Sum of the leaf expense lines (debit − credit); headings are not added twice. */
   total: number;
-  /** Each month's total across every listed line, January first. */
+  /** Each month's total across the leaf lines, January first. */
   monthTotals: number[];
-  /** Lines that spent money in the period. */
+  /** Leaf lines that spent money in the period. */
   count: number;
-  /** How much of `total` is cash paid to suppliers inside the period. */
-  supplierPayments: number;
+  /** Every party paid in the period, suppliers and customers alike. */
+  partyPayments: ExpensePartyPayment[];
+  /** Sum of `partyPayments`. Kept out of `total` so nothing is counted twice. */
+  partyPaymentsTotal: number;
+  /** Cash and bank movement, split by source, for tying to the cash book. */
+  reconciliation: ExpenseReconciliation;
 }
 
 /** One posted line of a chart account's sub-ledger, with the account it hit. */
@@ -643,12 +680,17 @@ export class ReportService {
       fgRow.soldValue = await this.soldFinishedGoods(to);
     }
 
-    // Raw and packing material get the mirror treatment: what manufacturing
-    // has already taken out of the account, and what is still in the store.
+    // Raw and packing material get the mirror treatment: what the production
+    // and packing orders dated in the period took out of the store, and what is
+    // still there. The value is the order consumption the materials consumption
+    // page shows — each consumption line at the price it was costed at — so it
+    // follows the bills of materials and FIFO layers instead of the ledger's
+    // manufacturing credits.
+    const consumed = await this.orderConsumption(from, to);
     for (const row of inventoryRows) {
       const itemType = INVENTORY_ITEM_TYPE_BY_CODE[row.accountCode];
-      if (itemType !== "RAW_MATERIAL" && itemType !== "PACKING_MATERIAL") continue;
-      row.usedValue = await this.issuedToProduction(row.accountId, to);
+      if (itemType === "RAW_MATERIAL") row.usedValue = consumed.rawMaterials;
+      if (itemType === "PACKING_MATERIAL") row.usedValue = consumed.packingMaterials;
     }
 
     // The periodic consumption (opening + purchases − closing) beside the posted
@@ -691,23 +733,6 @@ export class ReportService {
         ORDER BY quantity DESC`,
       [this.companyId, itemType],
     );
-  }
-
-  /**
-   * Material taken out of an inventory account by manufacturing production, as
-   * at `to`. Stock has no issue movements in this dataset, so the manufacturing
-   * vouchers are the only record of what was consumed.
-   */
-  private async issuedToProduction(accountId: number, to: string | null): Promise<number> {
-    const row = await this.db.get<{ value: number }>(
-      `SELECT COALESCE(SUM(l.credit), 0) AS value
-         FROM journal_entry_lines l
-         JOIN journal_entries je ON je.id = l.journal_entry_id
-        WHERE l.account_id = ? AND je.voucher_type = 'MANUFACTURING'
-          ${to ? "AND date(je.entry_date) <= date(?)" : ""}`,
-      to ? [accountId, to] : [accountId],
-    );
-    return toStorage(row?.value ?? 0);
   }
 
   /**
@@ -1962,27 +1987,43 @@ export class ReportService {
 
   /** Cash in Hand plus every cash account nested under it, at any depth. */
   private async cashAccountIds(): Promise<number[]> {
+    return (await this.moneyAccountIds()).cash;
+  }
+
+  /**
+   * Every account money physically passes through: the Cash in Hand tree,
+   * the imported Cash at Head Office / Mills accounts (1581*), and the bank
+   * tree. Bank is kept apart so the cash book can stay cash-only.
+   */
+  private async moneyAccountIds(): Promise<{ cash: number[]; bank: number[] }> {
     const accounts = await new AccountRepository(this.db).listForCompany(this.companyId, false);
     const byId = new Map(accounts.map((account) => [account.id, account]));
-    const root = accounts.find(
-      (account) => account.account_code === SystemAccountCodes.CASH_IN_HAND,
-    );
-    if (!root) return [];
     const childrenByParent = new Map<number, number[]>();
     for (const account of accounts) {
       const parentId = account.parent_account_id;
       if (parentId == null || !byId.has(parentId)) continue;
       childrenByParent.set(parentId, [...(childrenByParent.get(parentId) ?? []), account.id]);
     }
-    const ids: number[] = [];
-    const collect = (id: number): void => {
-      // Guard a mis-parented cycle rather than recursing forever.
-      if (ids.includes(id)) return;
-      ids.push(id);
-      for (const child of childrenByParent.get(id) ?? []) collect(child);
+    const collect = (roots: AccountRow[]): number[] => {
+      const ids: number[] = [];
+      const push = (id: number): void => {
+        // Guard a mis-parented cycle rather than recursing forever.
+        if (ids.includes(id)) return;
+        ids.push(id);
+        for (const child of childrenByParent.get(id) ?? []) push(child);
+      };
+      for (const root of roots) push(root.id);
+      return ids;
     };
-    collect(root.id);
-    return ids;
+    const cashRoots = accounts.filter(
+      (account) =>
+        account.account_code === SystemAccountCodes.CASH_IN_HAND ||
+        account.account_code.startsWith("1581"),
+    );
+    const bankRoots = accounts.filter(
+      (account) => account.account_code === SystemAccountCodes.BANK_ACCOUNTS,
+    );
+    return { cash: collect(cashRoots), bank: collect(bankRoots) };
   }
 
   /**
@@ -2110,7 +2151,12 @@ export class ReportService {
       return depth;
     };
 
-    const accountRows: ExpenseReportRow[] = [];
+    // Own movement of every expense account with activity. Headings are summed
+    // from these, so a level never counts its children twice.
+    const own = new Map<
+      number,
+      { amount: number; monthly: number[]; debit: number; credit: number }
+    >();
     for (const row of tbRows) {
       if (row.accountType !== "EXPENSE") continue;
       // The material accounts are printed as consumed-by-order rows below.
@@ -2120,25 +2166,81 @@ export class ReportService {
       // An account can close the period at zero and still have spent money in
       // a month (a refund wiped it out), so either stale is reason to list it.
       if (amount === 0 && !monthly.some((value: number) => value !== 0)) continue;
-
-      const base = {
-        code: row.displayCode || row.accountCode,
-        accountCode: row.accountCode,
-        level: depthOf(row.accountId),
-        debit: row.debit,
-        credit: row.credit,
-      };
-      accountRows.push({
-        key: `account-${row.accountId}`,
-        accountId: row.accountId,
-        kind: "ACCOUNT",
-        name: row.accountName,
-        amount,
-        monthly,
-        ...base,
-      });
+      own.set(row.accountId, { amount, monthly, debit: row.debit, credit: row.credit });
     }
 
+    // Include every expense ancestor of an active account so the tree prints
+    // its headings even when a heading has no postings of its own.
+    const rowIds = new Set(own.keys());
+    for (const id of [...own.keys()]) {
+      let cursor = byId.get(id)?.parentAccountId ?? null;
+      const seen = new Set<number>();
+      while (cursor != null && byId.has(cursor) && !seen.has(cursor)) {
+        seen.add(cursor);
+        const parent = byId.get(cursor)!;
+        if (parent.accountType !== "EXPENSE") break;
+        rowIds.add(cursor);
+        cursor = parent.parentAccountId;
+      }
+    }
+
+    // Subtotals: each active account's movement lands on itself and every
+    // expense ancestor, so a heading row already holds its whole branch.
+    const totals = new Map<
+      number,
+      { amount: number; monthly: number[]; debit: number; credit: number }
+    >();
+    const headings = new Set<number>();
+    for (const [id, values] of own) {
+      let cursor: number | null = id;
+      let first = true;
+      const seen = new Set<number>();
+      while (cursor != null && byId.has(cursor) && !seen.has(cursor)) {
+        seen.add(cursor);
+        const account: TrialBalanceRow = byId.get(cursor)!;
+        if (account.accountType !== "EXPENSE") break;
+        if (!first) headings.add(cursor);
+        first = false;
+        const sum = totals.get(cursor) ?? {
+          amount: 0,
+          monthly: new Array(12).fill(0),
+          debit: 0,
+          credit: 0,
+        };
+        sum.amount = toStorage(round2(sum.amount + values.amount));
+        sum.debit = toStorage(round2(sum.debit + values.debit));
+        sum.credit = toStorage(round2(sum.credit + values.credit));
+        for (let index = 0; index < 12; index += 1) {
+          sum.monthly[index] = toStorage(
+            round2(sum.monthly[index] + (values.monthly[index] ?? 0)),
+          );
+        }
+        totals.set(cursor, sum);
+        cursor = account.parentAccountId;
+      }
+    }
+
+    const accountRows: ExpenseReportRow[] = [...rowIds].map((id) => {
+      const row = byId.get(id)!;
+      const sum = totals.get(id) ?? { amount: 0, monthly: new Array(12).fill(0), debit: 0, credit: 0 };
+      return {
+        key: `account-${id}`,
+        accountId: id,
+        kind: "ACCOUNT" as const,
+        code: row.displayCode || row.accountCode,
+        accountCode: row.accountCode,
+        name: row.accountName,
+        level: depthOf(id),
+        amount: toStorage(sum.amount),
+        monthly: sum.monthly.map((value) => toStorage(value)),
+        debit: toStorage(sum.debit),
+        credit: toStorage(sum.credit),
+        parentAccountId: row.parentAccountId,
+        isHeading: headings.has(id),
+      };
+    });
+
+    const cogsRows: ExpenseReportRow[] = [];
     if (cost.materialAccounts.size > 0) {
       const monthly = await this.orderConsumptionByMonth(year, from ?? null, to ?? null);
       const materialRow = (
@@ -2159,8 +2261,10 @@ export class ReportService {
         monthly: monthlyValues,
         debit: toStorage(Decimal.max(amount, 0)),
         credit: toStorage(Decimal.max(-amount, 0)),
+        parentAccountId: null,
+        isHeading: false,
       });
-      accountRows.push(
+      cogsRows.push(
         materialRow(
           "cogs-raw-materials",
           "5002",
@@ -2177,15 +2281,25 @@ export class ReportService {
         ),
       );
     }
-    accountRows.sort((a, b) => compareAccountCode(a.code, b.code));
+    const rows = [...accountRows, ...cogsRows].sort((a, b) => compareAccountCode(a.code, b.code));
 
-    const payments = await this.supplierPaymentRows(year, from, to);
-    const rows = [...accountRows, ...payments];
-
-    const total = rows.reduce((sum, row) => sum.plus(row.amount), new Decimal(0));
-    const monthTotals = EXPENSE_REPORT_MONTHS.map((_, index) =>
-      toStorage(rows.reduce((sum, row) => sum + (row.monthly[index] ?? 0), 0)),
+    // Own movement only: a heading's figure is already its branch's subtotal,
+    // so adding both would double the branch.
+    const ownValues = [...own.values()];
+    const total = [...ownValues.map((value) => value.amount), ...cogsRows.map((row) => row.amount)].reduce(
+      (sum, amount) => sum.plus(amount),
+      new Decimal(0),
     );
+    const monthTotals = EXPENSE_REPORT_MONTHS.map((_, index) =>
+      toStorage(
+        ownValues.reduce((sum, value) => sum + (value.monthly[index] ?? 0), 0) +
+          cogsRows.reduce((sum, row) => sum + (row.monthly[index] ?? 0), 0),
+      ),
+    );
+
+    const partyPayments = await this.partyPaymentRows(from, to);
+    const reconciliation = await this.cashReconciliation(from, to);
+
     return {
       from: from ?? null,
       to: to ?? null,
@@ -2194,65 +2308,172 @@ export class ReportService {
       rows,
       total: toStorage(total),
       monthTotals,
-      count: rows.length,
-      supplierPayments: toStorage(
-        payments.reduce((sum, row) => sum.plus(row.amount), new Decimal(0)),
+      count: own.size + cogsRows.length,
+      partyPayments,
+      partyPaymentsTotal: toStorage(
+        partyPayments.reduce((sum, payment) => sum.plus(payment.amount), new Decimal(0)),
       ),
+      reconciliation,
     };
   }
 
   /**
-   * Cash paid to suppliers in the period, one row per payment: the voucher as
-   * the code, the supplier as the name, the amount spent as the figure.
-   * Payments settle a payable, so they are listed beside the expense accounts
-   * — and, as the printed expense chart does, counted in its total.
+   * Every party paid in the period — suppliers and customers alike. One
+   * journal entry is one voucher; its party is the line's tag, else the
+   * purchase invoice's supplier, else the expense/payment/receipt party.
    */
-  private async supplierPaymentRows(
-    year: number,
+  private async partyPaymentRows(
     from?: string | null,
     to?: string | null,
-  ): Promise<ExpenseReportRow[]> {
-    const payments = await this.db.all<{
+  ): Promise<ExpensePartyPayment[]> {
+    const money = await this.moneyAccountIds();
+    const ids = [...new Set([...money.cash, ...money.bank])];
+    if (ids.length === 0) return [];
+    const marks = ids.map(() => "?").join(", ");
+    const rows = await this.db.all<{
       id: number;
       voucher_number: string;
-      payment_date: string;
-      payment_method: string;
+      entry_date: string;
+      party_id: number | null;
       amount: number;
-      supplier_name: string;
     }>(
-      `SELECT pay.id, pay.voucher_number, pay.payment_date, pay.payment_method,
-              pay.amount, p.name AS supplier_name
-         FROM payments pay
-         JOIN parties p ON p.id = pay.party_id
-        WHERE pay.company_id = ? AND p.party_type IN ('SUPPLIER', 'BOTH')
-          AND (? IS NULL OR date(pay.payment_date) >= date(?))
-          AND (? IS NULL OR date(pay.payment_date) <= date(?))
-        ORDER BY pay.payment_date, pay.voucher_number`,
-      [this.companyId, from ?? null, from ?? null, to ?? null, to ?? null],
+      `SELECT je.id, je.voucher_number, je.entry_date,
+              COALESCE(
+                (SELECT l.party_id FROM journal_entry_lines l
+                  WHERE l.journal_entry_id = je.id AND l.party_id IS NOT NULL LIMIT 1),
+                (SELECT pi.supplier_id FROM purchase_invoices pi
+                  WHERE je.source_table = 'purchase_invoices' AND pi.id = je.source_id),
+                (SELECT pay.party_id FROM payments pay
+                  WHERE je.source_table = 'payments' AND pay.id = je.source_id),
+                (SELECT r.party_id FROM receipts r
+                  WHERE je.source_table = 'receipts' AND r.id = je.source_id)
+              ) AS party_id,
+              ROUND(SUM(jel.credit - jel.debit), 2) AS amount
+         FROM journal_entries je
+         JOIN journal_entry_lines jel ON jel.journal_entry_id = je.id
+        WHERE je.company_id = ? AND je.is_posted = 1
+          AND jel.account_id IN (${marks})
+          AND (? IS NULL OR je.entry_date >= ?)
+          AND (? IS NULL OR je.entry_date <= ?)
+        GROUP BY je.id
+       HAVING SUM(jel.credit - jel.debit) > 0.004
+        ORDER BY je.entry_date, je.voucher_number`,
+      [this.companyId, ...ids, from ?? null, from ?? null, to ?? null, to ?? null],
+    );
+    if (rows.length === 0) return [];
+
+    const partyIds = [...new Set(rows.map((row) => row.party_id).filter((id): id is number => id != null))];
+    const parties = new Map<number, { name: string; type: PartyType }>();
+    if (partyIds.length > 0) {
+      const marksParty = partyIds.map(() => "?").join(", ");
+      const found = await this.db.all<{ id: number; name: string; party_type: PartyType }>(
+        `SELECT id, name, party_type FROM parties WHERE id IN (${marksParty})`,
+        partyIds,
+      );
+      for (const party of found) parties.set(party.id, { name: party.name, type: party.party_type });
+    }
+
+    const byParty = new Map<number | null, ExpensePartyPayment>();
+    for (const row of rows) {
+      const id = row.party_id ?? null;
+      const party = id == null ? null : parties.get(id);
+      const entry = byParty.get(id) ?? {
+        partyId: id,
+        name: party?.name ?? (id == null ? "Unassigned" : `Party #${id}`),
+        partyType: party?.type ?? null,
+        amount: 0,
+        vouchers: [],
+      };
+      entry.amount = toStorage(round2(entry.amount + Number(row.amount ?? 0)));
+      entry.vouchers.push(String(row.voucher_number ?? ""));
+      byParty.set(id, entry);
+    }
+    return [...byParty.values()].sort((a, b) => b.amount - a.amount);
+  }
+
+  /**
+   * Cash and bank movement in the period, grouped by what caused it. This is
+   * the bridge between the expense report and the cash book: the same journal
+   * lines, split by source instead of by expense head.
+   */
+  private async cashReconciliation(
+    from?: string | null,
+    to?: string | null,
+  ): Promise<ExpenseReconciliation> {
+    const money = await this.moneyAccountIds();
+    const ids = [...new Set([...money.cash, ...money.bank])];
+    if (ids.length === 0) {
+      return { outTotal: 0, inTotal: 0, cashOut: 0, bankOut: 0, lines: [] };
+    }
+    const marks = ids.map(() => "?").join(", ");
+    const cashMarks = money.cash.length > 0 ? money.cash.map(() => "?").join(", ") : "NULL";
+    const rows = await this.db.all<{
+      source: string;
+      out_total: number;
+      in_total: number;
+      cash_out: number;
+    }>(
+      `SELECT COALESCE(NULLIF(je.source_table, ''), je.voucher_type) AS source,
+              ROUND(SUM(CASE WHEN jel.credit > jel.debit
+                             THEN jel.credit - jel.debit ELSE 0 END), 2) AS out_total,
+              ROUND(SUM(CASE WHEN jel.debit > jel.credit
+                             THEN jel.debit - jel.credit ELSE 0 END), 2) AS in_total,
+              ROUND(SUM(CASE WHEN jel.credit > jel.debit
+                              AND jel.account_id IN (${cashMarks})
+                             THEN jel.credit - jel.debit ELSE 0 END), 2) AS cash_out
+         FROM journal_entry_lines jel
+         JOIN journal_entries je ON je.id = jel.journal_entry_id
+        WHERE je.company_id = ? AND je.is_posted = 1
+          AND jel.account_id IN (${marks})
+          AND (? IS NULL OR je.entry_date >= ?)
+          AND (? IS NULL OR je.entry_date <= ?)
+        GROUP BY source
+        ORDER BY out_total DESC`,
+      [
+        ...money.cash,
+        this.companyId,
+        ...ids,
+        from ?? null,
+        from ?? null,
+        to ?? null,
+        to ?? null,
+      ],
     );
 
-    return payments.map((payment) => {
-      const monthly = new Array(12).fill(0);
-      const date = String(payment.payment_date ?? "");
-      const index = Number(date.slice(5, 7)) - 1;
-      if (date.slice(0, 4) === String(year) && index >= 0 && index <= 11) {
-        monthly[index] = toStorage(round2(Number(payment.amount ?? 0)));
+    const label = (source: string): string => {
+      switch (source) {
+        case "expenses":
+          return "Expense vouchers";
+        case "purchase_invoices":
+          return "Purchases paid at invoice";
+        case "payments":
+        case "PAYMENT":
+          return "Payment vouchers";
+        case "receipts":
+        case "RECEIPT":
+          return "Receipts (money in)";
+        case "journal_entries":
+        case "JOURNAL":
+          return "Journal vouchers";
+        default:
+          return source;
       }
-      const amount = toStorage(round2(Number(payment.amount ?? 0)));
-      return {
-        key: `payment-${payment.id}`,
-        accountId: 0,
-        kind: "SUPPLIER_PAYMENT" as const,
-        code: String(payment.voucher_number ?? ""),
-        accountCode: "",
-        name: String(payment.supplier_name ?? ""),
-        level: 0,
-        amount,
-        monthly,
-        debit: amount,
-        credit: 0,
-      };
-    });
+    };
+
+    const lines = rows
+      .map((row) => ({
+        source: row.source,
+        label: label(row.source),
+        amount: toStorage(round2(Number(row.out_total ?? 0))),
+      }))
+      .filter((line) => line.amount !== 0);
+    return {
+      outTotal: toStorage(rows.reduce((sum, row) => sum + Number(row.out_total ?? 0), 0)),
+      inTotal: toStorage(rows.reduce((sum, row) => sum + Number(row.in_total ?? 0), 0)),
+      cashOut: toStorage(rows.reduce((sum, row) => sum + Number(row.cash_out ?? 0), 0)),
+      bankOut: toStorage(rows.reduce((sum, row) => sum + Number(row.out_total ?? 0) - Number(row.cash_out ?? 0), 0)),
+      lines,
+    };
   }
 
   /**
@@ -2360,6 +2581,9 @@ export class ReportService {
     const lines: string[] = [];
     if (row.purchasedValue != null) {
       lines.push(line("↳ Purchases (invoices + JVs)", row.purchasedValue));
+    }
+    if (row.usedValue != null) {
+      lines.push(line("↳ Consumed by orders", row.usedValue));
     }
     const tags = row.tagBreakdown ?? [];
     if (tags.length === 0) return lines;

@@ -552,7 +552,7 @@ function GroupedTbRows({ group, showUnpriced, showStock, showBalances }: Grouped
                   <>
                     {row.purchasedValue != null &&
                       memoRow(`${row.accountId}-purchases`, "Purchases (invoices + JVs)", row.purchasedValue, true)}
-                    {memoRow(`${row.accountId}-used`, "Used in production", used, true)}
+                    {memoRow(`${row.accountId}-used`, "Consumed by orders", used, true)}
                     {showStock && hasStock && memoRow(`${row.accountId}-stock`, "In stock", stockTotal, true)}
                     {tags.map((tag) =>
                       memoRow(`${row.accountId}-tag-${tag.name}`, tag.name, tag.value, false, true),
@@ -1896,12 +1896,13 @@ export default function TrialBalancePage({ section = "reports" }: { section?: Re
           </button>
         </div>
         <p style={{ opacity: 0.7, fontSize: 12, marginBottom: 12 }}>
-          Every expense account with movement in the period, at the same display codes as the
+          Every expense head with movement in the period, at the same display codes as the
           trial balance, spread across the months of the report year (
-          {expenseReport ? expenseReport.year : new Date().getFullYear()}). Note 21's materials
-          print as consumed by the production and packing orders, so the note 21 rows add up to
-          the trial balance's Cost of Revenue line, and every payment to a supplier is listed on
-          its own line. Leave the dates empty for all posted entries.
+          {expenseReport ? expenseReport.year : new Date().getFullYear()}). Headings are
+          indented and carry the subtotal of the accounts beneath them. Note 21's materials
+          print as consumed by the production and packing orders. Payments to suppliers and
+          customers are listed separately and are not added to the expense total. Leave the
+          dates empty for all posted entries.
         </p>
         {expenseLoaded && expenseReport && (
           <table>
@@ -1925,11 +1926,9 @@ export default function TrialBalancePage({ section = "reports" }: { section?: Re
                 </tr>
               )}
               {expenseReport.rows.map((row) => (
-                <tr key={row.key}>
-                  <td>
-                    {row.kind === "SUPPLIER_PAYMENT"
-                      ? `Payment ${row.code} — ${row.name}`
-                      : `(${row.code}) ${row.name}`}
+                <tr key={row.key} style={row.isHeading ? { fontWeight: 600 } : undefined}>
+                  <td style={{ paddingLeft: 8 + (row.level - 1) * 16 }}>
+                    {`(${row.code}) ${row.name}`}
                   </td>
                   {row.monthly.map((value, index) => (
                     <td key={index} className="num">
@@ -1948,15 +1947,68 @@ export default function TrialBalancePage({ section = "reports" }: { section?: Re
                 ))}
                 <td className="num">{money(expenseReport.total)}</td>
               </tr>
-              {expenseReport.supplierPayments !== 0 && (
-                <tr>
-                  <td colSpan={expenseReport.months.length + 2} style={{ opacity: 0.7, fontSize: 12 }}>
-                    Including {money(expenseReport.supplierPayments)} paid to suppliers.
-                  </td>
-                </tr>
-              )}
             </tbody>
           </table>
+        )}
+
+        {expenseLoaded && expenseReport && expenseReport.partyPayments.length > 0 && (
+          <>
+            <h3 style={{ marginTop: 20 }}>
+              Paid to parties — {money(expenseReport.partyPaymentsTotal)}
+            </h3>
+            <table>
+              <thead>
+                <tr>
+                  <th>Party</th>
+                  <th>Type</th>
+                  <th>Vouchers</th>
+                  <th className="num">Amount</th>
+                </tr>
+              </thead>
+              <tbody>
+                {expenseReport.partyPayments.map((payment) => (
+                  <tr key={payment.partyId ?? "unassigned"}>
+                    <td>{payment.name}</td>
+                    <td>{payment.partyType ?? "—"}</td>
+                    <td style={{ fontSize: 12 }}>{payment.vouchers.join(", ")}</td>
+                    <td className="num">{money(payment.amount)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </>
+        )}
+
+        {expenseLoaded && expenseReport && (
+          <>
+            <h3 style={{ marginTop: 20 }}>Cash &amp; bank reconciliation</h3>
+            <table>
+              <thead>
+                <tr>
+                  <th>Source</th>
+                  <th className="num">Money out</th>
+                </tr>
+              </thead>
+              <tbody>
+                {expenseReport.reconciliation.lines.map((line) => (
+                  <tr key={line.source}>
+                    <td>{line.label}</td>
+                    <td className="num">{money(line.amount)}</td>
+                  </tr>
+                ))}
+                <tr className="total">
+                  <td>Total money out (cash {money(expenseReport.reconciliation.cashOut)}, bank{" "}
+                    {money(expenseReport.reconciliation.bankOut)})</td>
+                  <td className="num">{money(expenseReport.reconciliation.outTotal)}</td>
+                </tr>
+                <tr>
+                  <td colSpan={2} style={{ opacity: 0.7, fontSize: 12 }}>
+                    Money in over the same accounts: {money(expenseReport.reconciliation.inTotal)}.
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </>
         )}
       </div>
       )}

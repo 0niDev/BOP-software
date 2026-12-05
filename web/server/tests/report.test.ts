@@ -289,6 +289,8 @@ describe("ReportService", () => {
       if (row.soldValue != null) return count + 1;
       let linesForRow = count + (row.tagBreakdown?.length ? row.tagBreakdown.length + 1 : 0);
       if (row.purchasedValue != null) linesForRow += 1;
+      // Raw and packing material also print what the orders consumed.
+      if (row.usedValue != null) linesForRow += 1;
       return linesForRow;
     }, 0);
     expect(lines).toHaveLength(rows.length + memoLines + 6 + 2);
@@ -705,16 +707,56 @@ describe("ReportService", () => {
       report.rows.some((row) => row.kind === "ACCOUNT" && row.accountId === cogs.accountId),
     ).toBe(true);
 
-    // The payment is its own line, landed in October, and in the total.
-    const paymentRow = report.rows.find((row) => row.kind === "SUPPLIER_PAYMENT")!;
-    expect(paymentRow.name).toBe("Demo Supplier");
-    expect(paymentRow.amount).toBe(400);
-    expect(paymentRow.monthly[9]).toBe(400);
-    expect(report.supplierPayments).toBe(400);
+    // The payment is its own party line, and is kept out of the expense total.
+    const payment = report.partyPayments.find((row) => row.name === "Demo Supplier")!;
+    expect(payment.amount).toBe(400);
+    expect(report.partyPaymentsTotal).toBe(400);
     expect(report.total).toBeCloseTo(
-      report.rows.filter((row) => row.kind !== "SUPPLIER_PAYMENT").reduce((s, row) => s + row.amount, 0) + 400,
+      report.rows
+        .filter((row) => row.kind !== "COGS" && !row.isHeading)
+        .reduce((s, row) => s + row.amount, 0),
       2,
     );
     expect(report.monthTotals[9]).toBeCloseTo(report.total, 2);
+
+    // The reconciliation's money out is the same cash movement the payment made.
+    expect(report.reconciliation.outTotal).toBe(400);
+  });
+
+  it("prints expense headings with a subtree subtotal", async () => {
+    const parent = await accountId(ctx.db, "6000");
+    const child = await insertRow(ctx.db, "accounts", {
+      company_id: 1,
+      account_code: "6001",
+      account_name: "Office rent",
+      parent_account_id: parent,
+      account_type: "EXPENSE",
+      opening_balance: 0,
+      is_system_account: 0,
+      is_active: 1,
+    });
+    const expenses = new ExpenseService(ctx.db);
+    await expenses.createExpense({
+      accountId: parent,
+      expenseDate: "2026-10-03",
+      amount: 100,
+      paymentMethod: "CASH",
+    });
+    await expenses.createExpense({
+      accountId: child,
+      expenseDate: "2026-10-04",
+      amount: 250,
+      paymentMethod: "CASH",
+    });
+
+    const report = await reports.expenseReport("2026-10-01", "2026-10-31");
+    const heading = report.rows.find((row) => row.accountId === parent)!;
+    expect(heading.isHeading).toBe(true);
+    expect(heading.amount).toBe(350);
+    const childRow = report.rows.find((row) => row.accountId === child)!;
+    expect(childRow.parentAccountId).toBe(parent);
+    expect(childRow.isHeading).toBe(false);
+    // Only the leaves add to the total.
+    expect(report.total).toBe(350);
   });
 });
