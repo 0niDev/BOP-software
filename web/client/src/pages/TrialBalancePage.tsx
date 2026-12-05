@@ -13,6 +13,9 @@ import type { Account, AccountLedger, AccountLedgerRow, AccountType, AllPartyLed
 /** Chart-of-accounts order: assets, liabilities, equity, revenue, expenses. */
 const COA_ORDER: AccountType[] = ["ASSET", "LIABILITY", "EQUITY", "REVENUE", "EXPENSE"];
 
+/** Remembers the expense report's chosen format across visits. */
+const EXPENSE_FORMAT_KEY = "bop.expenseReportFormat";
+
 const TYPE_LABELS: Record<AccountType, string> = {
   ASSET: "Assets",
   LIABILITY: "Liabilities",
@@ -760,6 +763,10 @@ export default function TrialBalancePage({ section = "reports" }: { section?: Re
   // Expenses for a period, straight from the trial balance.
   const [expenseFrom, setExpenseFrom] = useState("");
   const [expenseTo, setExpenseTo] = useState("");
+  /** The report body: the printed monthly chart, or the earlier plain list. */
+  const [expenseFormat, setExpenseFormat] = useState<"chart" | "list">(() =>
+    localStorage.getItem(EXPENSE_FORMAT_KEY) === "list" ? "list" : "chart",
+  );
   const [expenseReport, setExpenseReport] = useState<ExpenseReportResult | null>(null);
   const [expenseLoaded, setExpenseLoaded] = useState(false);
   const [expenseBusy, setExpenseBusy] = useState(false);
@@ -1912,6 +1919,22 @@ export default function TrialBalancePage({ section = "reports" }: { section?: Re
             <label>To</label>
             <input type="date" value={expenseTo} onChange={(e) => setExpenseTo(e.target.value)} />
           </div>
+          <div>
+            <label>Format</label>
+            <SearchableSelect
+              value={expenseFormat}
+              onChange={(next) => {
+                const format = next === "list" ? "list" : "chart";
+                setExpenseFormat(format);
+                localStorage.setItem(EXPENSE_FORMAT_KEY, format);
+              }}
+              ariaLabel="Expense report format"
+              options={[
+                { value: "chart", label: "Monthly chart" },
+                { value: "list", label: "Simple list" },
+              ]}
+            />
+          </div>
           <button className="primary" onClick={() => void loadExpenseReport()} disabled={expenseBusy}>
             {expenseBusy ? "Loading…" : "Generate report"}
           </button>
@@ -1935,9 +1958,41 @@ export default function TrialBalancePage({ section = "reports" }: { section?: Re
           indented and carry the subtotal of the accounts beneath them. Note 21's materials
           print as consumed by the production and packing orders. Payments to suppliers and
           customers are listed separately and are not added to the expense total. Leave the
-          dates empty for all posted entries.
+          dates empty for all posted entries. Format switches between the monthly chart
+          (January–December columns and a total) and the plain code / level / amount list.
         </p>
-        {expenseLoaded && expenseReport && (
+        {expenseLoaded && expenseReport && expenseFormat === "list" && (
+          <table>
+            <thead>
+              <tr>
+                <th>Code</th>
+                <th>Expense level</th>
+                <th className="num">Amount</th>
+              </tr>
+            </thead>
+            <tbody>
+              {expenseReport.rows.length === 0 && (
+                <tr>
+                  <td colSpan={3} style={{ opacity: 0.7 }}>
+                    No expense movement in this period.
+                  </td>
+                </tr>
+              )}
+              {expenseReport.rows.map((row) => (
+                <tr key={row.key} style={row.isHeading ? { fontWeight: 600 } : undefined}>
+                  <td>{row.code}</td>
+                  <td style={{ paddingLeft: 8 }}>{row.name}</td>
+                  <td className="num">{money(row.amount)}</td>
+                </tr>
+              ))}
+              <tr className="total">
+                <td colSpan={2}>Total Expenses</td>
+                <td className="num">{money(expenseReport.total)}</td>
+              </tr>
+            </tbody>
+          </table>
+        )}
+        {expenseLoaded && expenseReport && expenseFormat === "chart" && (
           <table>
             <thead>
               <tr>
