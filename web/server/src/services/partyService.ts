@@ -19,7 +19,6 @@ import {
   AccountingService,
   type JournalLineInput,
 } from "./accountingService.js";
-import { AccountService } from "./accountService.js";
 import { deleteJournalById } from "./journalEffects.js";
 
 const PARTY_TYPES: readonly PartyType[] = ["CUSTOMER", "SUPPLIER", "BOTH"];
@@ -92,7 +91,6 @@ export class PartyService {
   private readonly accounts: AccountRepository;
   private readonly journal: JournalRepository;
   private readonly accounting: AccountingService;
-  private readonly accountService: AccountService;
   private readonly systemAccounts: SystemAccountResolver;
 
   constructor(
@@ -103,7 +101,6 @@ export class PartyService {
     this.accounts = new AccountRepository(db);
     this.journal = new JournalRepository(db);
     this.accounting = new AccountingService(db, companyId);
-    this.accountService = new AccountService(db, companyId);
     this.systemAccounts = new SystemAccountResolver(db, companyId);
   }
 
@@ -140,6 +137,17 @@ export class PartyService {
 
     await this.validateAccountLink(input.partyType, input.accountId ?? null);
 
+    // Parties share the control account — A/R for customers, A/P for suppliers
+    // — the way the existing chart books them. The party ledger is the
+    // party_id carried on the journal lines, so a new party must not fork a
+    // sub-account off the control (that would make the control a header and
+    // take it out of journal-voucher reach).
+    const controlAccountId = await this.systemAccounts.idFor(
+      input.partyType === "SUPPLIER"
+        ? SystemAccountCodes.ACCOUNTS_PAYABLE
+        : SystemAccountCodes.ACCOUNTS_RECEIVABLE,
+    );
+
     const id = await this.db.transaction(async () => {
       if (code === null) {
         const documentType =
@@ -149,18 +157,13 @@ export class PartyService {
           documentType,
         );
       }
-      // Every party gets its own sub-ledger account, so a JV can post straight
-      // to "this party" under A/R or A/P.
-      const accountId =
-        input.accountId ??
-        (await this.createPartyAccount(name, code as string, input.partyType));
       return this.parties.insert({
         company_id: this.companyId,
         code: code as string,
         name,
         party_type: input.partyType,
         credit_limit: creditLimit,
-        account_id: accountId,
+        account_id: input.accountId ?? controlAccountId,
         phone: input.phone ?? null,
         address: input.address ?? null,
         email: input.email ?? null,
@@ -171,32 +174,6 @@ export class PartyService {
     });
 
     return this.parties.requireById(id);
-  }
-
-  /**
-   * Sub-ledger account for a new party: a child of A/R (customers / both) or
-   * A/P (suppliers), the same fallback the posting code uses. The account code
-   * is auto-allocated by AccountService.
-   */
-  private async createPartyAccount(
-    name: string,
-    code: string,
-    partyType: PartyType,
-  ): Promise<number> {
-    const parentCode =
-      partyType === "SUPPLIER"
-        ? SystemAccountCodes.ACCOUNTS_PAYABLE
-        : SystemAccountCodes.ACCOUNTS_RECEIVABLE;
-    const parentId = await this.systemAccounts.idFor(parentCode);
-    const parent = await this.accounts.findById(parentId);
-    if (!parent)
-      throw new ValidationError(`Control account ${parentCode} is missing.`);
-    const account = await this.accountService.create({
-      accountName: `${name} (${code})`,
-      accountType: parent.account_type,
-      parentAccountId: parentId,
-    });
-    return account.id;
   }
 
   async update(id: number, input: UpdatePartyInput): Promise<PartyRow> {

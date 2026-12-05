@@ -626,12 +626,19 @@ export class ReportService {
    * correction (opening stock, a consumption true-up, an inventory rebuild), so
    * treating its debit as a purchase inflates the figure — often doubles it.
    * This is the same definition the materials-consumption report uses for its
-   * purchases column, so the two reports cannot disagree.
+   * purchases column, so the two reports cannot disagree — including the same
+   * cutover: the books begin on 1 November, so an invoice dated before it (the
+   * October purchases that are already inside the opening stock) is not a
+   * purchase of the period.
    */
   private async materialPurchases(
     from: string | null,
     to: string | null,
   ): Promise<Map<string, number>> {
+    const start = from && from > CONSUMPTION_CUTOVER_DATE ? from : CONSUMPTION_CUTOVER_DATE;
+    const end = to || null;
+    // A window that closes before the books begin has no purchases to report.
+    if (end !== null && end < CONSUMPTION_CUTOVER_DATE) return new Map();
     const rows = await this.db.all<{ item_type: string; value: number }>(
       `SELECT i.item_type, ROUND(SUM(pii.line_total), 2) value
          FROM purchase_invoice_items pii
@@ -639,10 +646,10 @@ export class ReportService {
          JOIN items i ON i.id = pii.item_id
         WHERE pi.company_id = ?
           AND COALESCE(pi.status, '') <> 'CANCELLED'
-          AND (? IS NULL OR date(pi.invoice_date) >= date(?))
+          AND date(pi.invoice_date) >= date(?)
           AND (? IS NULL OR date(pi.invoice_date) <= date(?))
         GROUP BY i.item_type`,
-      [this.companyId, from, from, to, to],
+      [this.companyId, start, end, end],
     );
     const map = new Map<string, number>();
     for (const row of rows) map.set(row.item_type, toStorage(round2(Number(row.value ?? 0))));

@@ -147,7 +147,8 @@ describe("PartyService", () => {
     ).rejects.toBeInstanceOf(ValidationError);
   });
 
-  it("gives every new party its own sub-account under A/R or A/P", async () => {
+  it("links every new party to the A/R or A/P control account, like the existing ones", async () => {
+    const before = (await accounts.list()).length;
     const customer = await parties.create({
       name: "Ledger Customer",
       partyType: "CUSTOMER",
@@ -157,20 +158,12 @@ describe("PartyService", () => {
       partyType: "SUPPLIER",
     });
 
-    const customerAccount = await accounts.get(customer.account_id as number);
-    expect(customerAccount.account_name).toBe(
-      `Ledger Customer (${customer.code})`,
-    );
-    expect(customerAccount.parent_account_id).toBe(
-      await accountId(ctx.db, "1100"),
-    );
-    expect(customerAccount.account_type).toBe("ASSET");
-
-    const supplierAccount = await accounts.get(supplier.account_id as number);
-    expect(supplierAccount.parent_account_id).toBe(
-      await accountId(ctx.db, "2000"),
-    );
-    expect(supplierAccount.account_type).toBe("LIABILITY");
+    // Shared control accounts: no per-party sub-account is forked off A/R or
+    // A/P, so the control stays a posting account and the party shows up as a
+    // party row beneath it.
+    expect(customer.account_id).toBe(await accountId(ctx.db, "1100"));
+    expect(supplier.account_id).toBe(await accountId(ctx.db, "2000"));
+    expect((await accounts.list()).length).toBe(before);
   });
 
   it("enforces account linkage: customers need an ASSET, suppliers a LIABILITY", async () => {
@@ -277,7 +270,8 @@ describe("PartyService", () => {
     expect((await reports.trialBalance()).balanced).toBe(true);
     const retained = await accountId(ctx.db, "3100");
     const tb = await reports.trialBalance();
-    // Openings post to each party's own sub-account under A/R / A/P.
+    // Openings post to the shared A/R / A/P control account, tagged with the
+    // party on the line, the same way every other party posting lands.
     expect(
       tb.rows.find((r) => r.accountId === (customer.account_id as number))!
         .closingDebit,

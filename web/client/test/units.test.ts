@@ -359,6 +359,22 @@ test("journal vouchers only offer COA accounts at level 3 or deeper", async () =
   expect(postableAccounts(accounts).map((account) => account.id)).toEqual([3, 6]);
 });
 
+test("A/R and A/P stay postable once party sub-ledgers sit beneath them", async () => {
+  const { postableAccounts } = await import("../src/pages/JournalVouchersPage");
+  const base = { account_type: "ASSET" as const, account_name: "x", account_subtype: null, opening_balance: 0, is_system_account: 0, is_active: 1 };
+  const a = (id: number, parent: number | null, code: string) => ({ ...base, id, account_code: code, parent_account_id: parent });
+  const accounts = [
+    a(1, null, "1"), // L1 Assets
+    a(2, 1, "13"), //   L2 Current Assets
+    a(3, 2, "15700"), // L3 Other Receivable
+    a(4, 3, "1100"), //  L4 A/R control — kept even with a child
+    a(5, 4, "ACCOUNT-00001"), // L5 party sub-ledger
+    a(6, 3, "1200"), //  L4 ordinary header — still skipped
+    a(7, 6, "1201"), //  L5 ledger
+  ];
+  expect(postableAccounts(accounts).map((account) => account.id)).toEqual([4, 5, 7]);
+});
+
 test("journal groups are level-3 categories with their level-4 accounts", async () => {
   const { journalGroups } = await import("../src/pages/JournalVouchersPage");
   const base = { account_type: "ASSET" as const, account_name: "x", account_subtype: null, opening_balance: 0, is_system_account: 0, is_active: 1 };

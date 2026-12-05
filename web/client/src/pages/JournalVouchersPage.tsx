@@ -84,9 +84,15 @@ export function accountDepths(accounts: readonly Account[]): Map<number, number>
   return depths;
 }
 
+/** Control accounts that stay postable even once party sub-ledgers are created
+ * beneath them: sales/purchase postings, receipts and payments hit these
+ * directly, with the party recorded on the line (party_id). */
+const CONTROL_ACCOUNT_CODES: ReadonlySet<string> = new Set(["1100", "2000"]);
+
 /** Accounts a journal line may hit: ledger (leaf) accounts at level 3 or
- * deeper. Headers are not listed, but a level-3 header can still be used by
- * leaving the account blank and picking it as the group. */
+ * deeper, plus the A/R and A/P control accounts. Headers are not listed, but
+ * a level-3 header can still be used by leaving the account blank and picking
+ * it as the group. */
 export function postableAccounts(
   accounts: readonly Account[],
   depths: ReadonlyMap<number, number> = accountDepths(accounts),
@@ -95,7 +101,9 @@ export function postableAccounts(
     accounts.map((account) => account.parent_account_id).filter((id): id is number => id != null),
   );
   return accounts.filter(
-    (account) => !parentIds.has(account.id) && (depths.get(account.id) ?? 0) >= 3,
+    (account) =>
+      (depths.get(account.id) ?? 0) >= 3 &&
+      (!parentIds.has(account.id) || CONTROL_ACCOUNT_CODES.has(account.account_code)),
   );
 }
 

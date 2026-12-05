@@ -104,6 +104,14 @@ function money(value: number, style: Style = {}): CellObject {
   return { value, type: Number, format: MONEY_FORMAT, ...style };
 }
 
+/** A money figure as the screen prints it, for headings that mix text and an amount. */
+function moneyText(value: number): string {
+  return value.toLocaleString("en-PK", {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+}
+
 /** A plain number cell (ids, quantities) with thousands separators. */
 function quantity(value: number, style: Style = {}): CellObject {
   return { value, type: Number, format: QUANTITY_FORMAT, ...style };
@@ -1199,7 +1207,7 @@ export class ReportXlsx {
         money(report.total, TOTAL),
       ],
       [],
-      [text(`Paid to parties — ${money(report.partyPaymentsTotal)}`, HEADER), "", "", ""],
+      [text(`Paid to parties — ${moneyText(report.partyPaymentsTotal)}`, HEADER), "", "", ""],
       [
         text("Party", HEADER),
         text("Type", HEADER),

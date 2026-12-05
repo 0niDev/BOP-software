@@ -151,7 +151,7 @@ describe("xlsx report exports", () => {
     const plFiles = open((await xlsx.profitAndLoss({})).buffer);
     const plStrings = strings(plFiles);
     expect(plStrings).toContain("Description");
-    expect(plStrings).toContain("Sales - Net");
+    expect(plStrings).toContain("Sales Revenue");
     expect(plStrings).toContain("Profit/(Loss) C/F to B/Sheet");
     // The combined workbook's P&L sheet is the same face.
     const allFiles = open((await xlsx.all({})).buffer);
@@ -159,7 +159,7 @@ describe("xlsx report exports", () => {
     const profitCf = face?.find((line) => line.headingId === "profit-cf")?.value;
     expect(profitCf).toBeDefined();
     expect(worksheet(allFiles, 2)).toContain(`<v>${profitCf}</v>`);
-    expect(strings(allFiles)).toContain("Sales - Net");
+    expect(strings(allFiles)).toContain("Sales Revenue");
     expect(strings(allFiles)).toContain("Cost of Sales");
 
     const balanceSheet = await reports.balanceSheet(null);
@@ -245,7 +245,7 @@ describe("xlsx report exports", () => {
     const text = strings(files);
 
     expect(text).toContain("Note");
-    expect(text).toContain("Sales - Net");
+    expect(text).toContain("Sales Revenue");
     expect(text).toContain("Acc. Profit/(Loss) B/F (y/opening)");
     expect(text).toContain("29");
     // Each line carries the side it sits on, sales on the credit side.
@@ -269,7 +269,7 @@ describe("xlsx report exports", () => {
 
     expect(sheetNames(files)).toEqual(["Notes"]);
     expect(text).toContain("Note No : 20");
-    expect(text).toContain("Sales - Net");
+    expect(text).toContain("Sales Revenue");
     expect(text).toContain("Note No : 21");
     expect(text).toContain("Cost of Revenue");
     expect(text).toContain("*** End of Report ***");
