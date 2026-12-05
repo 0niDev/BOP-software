@@ -13,7 +13,9 @@ import { UnbalancedJournalEntryError, ConflictError, NotFoundError, ValidationEr
 import { Decimal, round2, toStorage, type MoneyLike } from "../domain/money.js";
 import { AccountRepository } from "../repositories/accountRepository.js";
 import { JournalRepository, type JournalLineRow } from "../repositories/journalRepository.js";
+import { AuditService } from "./auditService.js";
 import { assignDisplayCodes } from "./displayCodes.js";
+import { deleteJournalById } from "./journalEffects.js";
 
 const ROUNDING_TOLERANCE = "0.01";
 
@@ -148,6 +150,7 @@ function place(
 export class AccountingService {
   private readonly journal: JournalRepository;
   private readonly accounts: AccountRepository;
+  private readonly audit: AuditService;
 
   constructor(
     private readonly db: SqlDatabase,
@@ -155,6 +158,7 @@ export class AccountingService {
   ) {
     this.journal = new JournalRepository(db);
     this.accounts = new AccountRepository(db);
+    this.audit = new AuditService(db);
   }
 
   /**
@@ -400,6 +404,56 @@ export class AccountingService {
       ]);
       const row = await this.journal.findById(reversalId);
       return { id: reversalId, voucherNumber: String(row?.voucher_number ?? "") };
+    });
+  }
+
+  /**
+   * Delete a manual voucher outright: its lines and header are removed instead
+   * of being opposed by a second voucher, so the ledger ends where it was
+   * before the voucher was posted. The create payload is kept in the audit
+   * trail so Deleted records can re-post it. A voucher that already has a
+   * reversal is refused — the reversal would be left opposing nothing.
+   */
+  async deleteManualJournal(id: number, userId: number | null = null): Promise<void> {
+    const entry = await this.journal.findById(id);
+    if (!entry) throw new NotFoundError(`Journal entry ${id} not found.`);
+    if (entry.voucher_type !== "JOURNAL" || entry.source_table !== "journal_entries") {
+      throw new ValidationError(
+        "Only manual journal vouchers can be deleted here — correct the source document instead.",
+      );
+    }
+    const voucherNumber = String(entry.voucher_number);
+    if (await this.journal.findManualReferencing(this.companyId, voucherNumber)) {
+      throw new ConflictError(`${voucherNumber} has already been reversed. Delete the reversal first.`);
+    }
+
+    const lines = await this.journal.findLinesForEntry(id);
+    const totalDebit = lines.reduce((sum, line) => sum + Number(line.debit), 0);
+
+    await this.db.transaction(async () => {
+      await deleteJournalById(this.db, id);
+      await this.audit.record({
+        userId,
+        action: "DELETE",
+        table: "journal_entries",
+        entityId: id,
+        details: {
+          voucherNumber,
+          input: {
+            entryDate: String(entry.entry_date),
+            narration: entry.narration ?? null,
+            referenceNo: entry.reference_no ?? null,
+            amount: totalDebit,
+            lines: lines.map((line) => ({
+              accountId: Number(line.account_id),
+              partyId: line.party_id == null ? null : Number(line.party_id),
+              description: (line.description as string | null) ?? null,
+              debit: Number(line.debit),
+              credit: Number(line.credit),
+            })),
+          },
+        },
+      });
     });
   }
 

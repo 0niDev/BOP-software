@@ -10,6 +10,7 @@
  */
 import type { SqlDatabase } from "../db/types.js";
 import { ConflictError, NotFoundError, ValidationError } from "../domain/errors.js";
+import { AccountingService } from "./accountingService.js";
 import { AssetService } from "./assetService.js";
 import { AuditService, type AuditEntry } from "./auditService.js";
 import { BankingService } from "./bankingService.js";
@@ -34,6 +35,7 @@ export class RestoreService {
   private readonly banking: BankingService;
   private readonly returns: ReturnsService;
   private readonly assets: AssetService;
+  private readonly accounting: AccountingService;
 
   constructor(
     db: SqlDatabase,
@@ -45,6 +47,7 @@ export class RestoreService {
     this.banking = new BankingService(db, companyId);
     this.returns = new ReturnsService(db, companyId);
     this.assets = new AssetService(db, companyId);
+    this.accounting = new AccountingService(db, companyId);
   }
 
   listDeleted(): Promise<Array<AuditEntry & { restored: boolean }>> {
@@ -118,6 +121,16 @@ export class RestoreService {
         return (
           await this.returns.createPurchaseReturn({ ...input, createdBy: userId } as never)
         ).id;
+
+      case "journal_entries": {
+        // The original voucher number is gone with the entry; re-post under a
+        // fresh JV number like every other restore.
+        const journalInput = { ...input };
+        delete journalInput.voucherNumber;
+        return (
+          await this.accounting.createManualJournal({ ...journalInput, createdBy: userId } as never)
+        ).id;
+      }
 
       case "assets":
         return (await this.assets.create({ ...input } as never)).account_id;

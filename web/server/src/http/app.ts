@@ -1632,6 +1632,13 @@ export function createApp(
     res.json(await accounting.updateManualJournal(Number(req.params.id), body));
   });
 
+  /** Remove a manual voucher from the ledger; Deleted records can restore it. */
+  app.delete("/api/journal-entries/:id", requireAuth, async (req, res) => {
+    const user = (req as Request & { user?: Session }).user;
+    await accounting.deleteManualJournal(Number(req.params.id), user?.userId ?? null);
+    res.json({ ok: true });
+  });
+
   /** Correct a manual voucher by posting its opposite on a chosen date. */
   app.post("/api/journal-entries/:id/reverse", requireAuth, async (req, res) => {
     const user = (req as Request & { user?: Session }).user;

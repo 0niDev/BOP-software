@@ -214,8 +214,7 @@ export default function JournalVouchersPage() {
   const justAdded = useRef(false);
 
   const [detail, setDetail] = useState<JournalEntryDetail | null>(null);
-  const [reverseTarget, setReverseTarget] = useState<ManualJournalEntry | null>(null);
-  const [reverseDate, setReverseDate] = useState(today);
+  const [deleting, setDeleting] = useState<number | null>(null);
   const [exporting, setExporting] = useState<number | null>(null);
 
   async function refresh(): Promise<void> {
@@ -419,22 +418,26 @@ export default function JournalVouchersPage() {
     }
   }
 
-  async function reverse(): Promise<void> {
-    if (!reverseTarget) return;
+  async function remove(entry: ManualJournalEntry): Promise<void> {
+    if (
+      !window.confirm(
+        `Delete ${entry.voucher_number}? Its ledger entry is removed; you can restore it from Deleted records.`,
+      )
+    ) {
+      return;
+    }
     setError(null);
     setNotice(null);
-    setBusy(true);
+    setDeleting(entry.id);
     try {
-      const created = await api.reverseJournalEntry(reverseTarget.id, {
-        reversalDate: reverseDate,
-      });
-      setNotice(`Reversed ${reverseTarget.voucher_number} with ${created.voucherNumber}.`);
-      setReverseTarget(null);
+      await api.deleteJournalEntry(entry.id);
+      if (detail?.id === entry.id) setDetail(null);
+      setNotice(`${entry.voucher_number} deleted. Restore it from Deleted records if needed.`);
       await refresh();
     } catch (err) {
-      setError(message(err, "Failed to reverse the voucher."));
+      setError(message(err, "Failed to delete the voucher."));
     } finally {
-      setBusy(false);
+      setDeleting(null);
     }
   }
 
@@ -675,45 +678,6 @@ export default function JournalVouchersPage() {
         </div>
       )}
 
-      {reverseTarget && (
-        <div
-          className="modal-overlay"
-          role="presentation"
-          onMouseDown={(event) => {
-            if (event.target === event.currentTarget) setReverseTarget(null);
-          }}
-          onKeyDown={(event) => {
-            if (event.key === "Escape") setReverseTarget(null);
-          }}
-        >
-          <div className="modal" role="dialog" aria-modal="true" aria-label="Reverse journal voucher">
-            <h2 style={{ marginTop: 0 }}>Reverse {reverseTarget.voucher_number}</h2>
-            <p className="sub" style={{ marginTop: 0 }}>
-              Posts the opposite entry for {money(reverseTarget.total_debit)}. The original stays in
-              the ledger.
-            </p>
-            {error && <div className="error">{error}</div>}
-            <div>
-              <label>Reversal date</label>
-              <input
-                type="date"
-                autoFocus
-                value={reverseDate}
-                onChange={(e) => setReverseDate(e.target.value)}
-              />
-            </div>
-            <div className="row" style={{ marginTop: 12 }}>
-              <button type="button" onClick={() => setReverseTarget(null)}>
-                Cancel
-              </button>
-              <button className="primary" type="button" disabled={busy} onClick={() => void reverse()}>
-                {busy ? "Posting…" : "Post reversal"}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
       <div className="card">
         <div className="row" style={{ alignItems: "center" }}>
           <h2 style={{ flex: 1, margin: 0 }}>
@@ -757,8 +721,12 @@ export default function JournalVouchersPage() {
                   >
                     {exporting === entry.id ? "Preparing…" : "PDF"}
                   </button>{" "}
-                  <button type="button" onClick={() => setReverseTarget(entry)}>
-                    Reverse
+                  <button
+                    type="button"
+                    disabled={deleting === entry.id}
+                    onClick={() => void remove(entry)}
+                  >
+                    {deleting === entry.id ? "Deleting…" : "Delete"}
                   </button>
                 </td>
               </tr>

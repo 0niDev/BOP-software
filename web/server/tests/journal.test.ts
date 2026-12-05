@@ -3,6 +3,7 @@ import { UnbalancedJournalEntryError, ValidationError } from "../src/domain/erro
 import { AccountingService } from "../src/services/accountingService.js";
 import { ExpenseService } from "../src/services/expenseService.js";
 import { ReportService } from "../src/services/reportService.js";
+import { RestoreService } from "../src/services/restoreService.js";
 import { accountId, freshDb, type TestContext } from "./helpers/db.js";
 
 let ctx: TestContext;
@@ -219,6 +220,79 @@ describe("manual journal vouchers", () => {
     await expect(
       accounting.reverseManualJournal(Number(je!.id)),
     ).rejects.toBeInstanceOf(ValidationError);
+  });
+
+  it("deletes a manual voucher without leaving a reversal behind", async () => {
+    const created = await accounting.createManualJournal({
+      entryDate: "2026-10-20",
+      narration: "To delete",
+      lines: [
+        { accountId: cashId, debit: 150 },
+        { accountId: revenueId, credit: 150 },
+      ],
+    });
+    expect(await accounting.getAccountBalance(cashId)).toBe(150);
+
+    await accounting.deleteManualJournal(created.id);
+
+    expect(await accounting.getAccountBalance(cashId)).toBe(0);
+    expect(await accounting.listManualJournals()).toHaveLength(0);
+    expect(await accounting.getJournalEntry("journal_entries", created.id)).toBeNull();
+  });
+
+  it("restores a deleted voucher as a new JV through the audit trail", async () => {
+    const restore = new RestoreService(ctx.db);
+    const created = await accounting.createManualJournal({
+      entryDate: "2026-10-20",
+      narration: "Restorable",
+      lines: [
+        { accountId: cashId, debit: 90 },
+        { accountId: revenueId, credit: 90 },
+      ],
+    });
+    await accounting.deleteManualJournal(created.id);
+
+    const entry = (await restore.listDeleted()).find(
+      (row) => row.entity_table === "journal_entries" && !row.restored,
+    );
+    expect(entry).toBeDefined();
+
+    const result = await restore.restore(entry!.id);
+    const je = await accounting.getJournalEntry("journal_entries", result.id);
+    expect(String(je!.voucher_number)).toMatch(/^JV-\d+$/);
+    expect(String(je!.voucher_number)).not.toBe(created.voucherNumber);
+    expect(je!.narration).toBe("Restorable");
+    expect(await accounting.getAccountBalance(cashId)).toBe(90);
+
+    // A second restore of the same deletion is refused.
+    await expect(restore.restore(entry!.id)).rejects.toBeInstanceOf(Error);
+  });
+
+  it("refuses to delete a voucher that has already been reversed", async () => {
+    const created = await accounting.createManualJournal({
+      entryDate: "2026-10-20",
+      lines: [
+        { accountId: cashId, debit: 50 },
+        { accountId: revenueId, credit: 50 },
+      ],
+    });
+    await accounting.reverseManualJournal(created.id, { reversalDate: "2026-10-21" });
+
+    await expect(accounting.deleteManualJournal(created.id)).rejects.toBeInstanceOf(Error);
+  });
+
+  it("refuses to delete an entry owned by another document", async () => {
+    const expenses = new ExpenseService(ctx.db);
+    const bill = await expenses.createExpense({
+      accountId: await accountId(ctx.db, "6000"),
+      expenseDate: "2026-10-20",
+      amount: 75,
+      paymentMethod: "CASH",
+    });
+    const je = await accounting.getJournalEntry("expenses", bill.id);
+    await expect(accounting.deleteManualJournal(Number(je!.id))).rejects.toBeInstanceOf(
+      ValidationError,
+    );
   });
 
   it("rejects a duplicate manual voucher number", async () => {

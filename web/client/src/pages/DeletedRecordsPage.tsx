@@ -14,6 +14,7 @@ const TABLE_LABELS: Record<string, string> = {
   sales_returns: "Sales return",
   purchase_returns: "Purchase return",
   assets: "Fixed asset",
+  journal_entries: "Journal voucher",
 };
 
 function label(table: string): string {

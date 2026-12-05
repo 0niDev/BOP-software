@@ -712,6 +712,8 @@ export const api = {
       method: "POST",
       body: JSON.stringify(body),
     }),
+  deleteJournalEntry: (id: number) =>
+    request<{ ok: boolean }>(`/api/journal-entries/${id}`, { method: "DELETE" }),
   /** Rewrite an existing manual voucher; the voucher number is kept. */
   updateJournalEntry: (
     id: number,
