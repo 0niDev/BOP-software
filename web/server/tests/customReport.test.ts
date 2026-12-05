@@ -43,32 +43,61 @@ async function seedSale(): Promise<void> {
 }
 
 describe("CustomReportService", () => {
-  it("defaults to the chart-of-accounts P&L layout with its note numbers", async () => {
+  it("defaults to the printed P&L layout with its note numbers", async () => {
     const result = await custom.build("PL");
 
-    // Buckets that renamed a group of accounts are gone: the chart's own
-    // accounts print under their chart names.
-    const names = result.headings.map((heading) => heading.name);
-    expect(names).not.toContain("Sales - Net");
-    expect(names).toContain("Sales Revenue");
-    expect(names).toContain("Sales Returns & Allowances");
-    const chartNames = new Set(
-      (
-        await ctx.db.all<{ account_name: string }>(
-          "SELECT account_name FROM accounts WHERE company_id = 1 AND account_type IN ('REVENUE','EXPENSE')",
-        )
-      ).map((account) => account.account_name),
-    );
-    for (const heading of result.headings) {
-      if (heading.kind !== "accounts" || heading.accountIds.length === 0) continue;
-      // The virtual opening-profit line is not a chart account.
-      if (heading.accountIds.some((id) => id <= 0)) continue;
-      expect(chartNames.has(heading.name)).toBe(true);
-    }
+    expect(result.headings.map((heading) => heading.name)).toEqual([
+      "Sales - Net",
+      "Discount",
+      "Cost of Goods Sold",
+      "Waste",
+      "Utility Expense",
+      "Advertisement",
+      "Other Expenses",
+      "Raw Materials",
+      "Packing Material",
+      "Miscellaneous Expenses",
+      "Repair Vehicle",
+      "Depreciation",
+      "Salaries & Wages",
+      "Repair & Maintenance",
+      "Insurance",
+      "Cost of Revenue",
+      "Gross Profit/(Loss)",
+      "Salaries & Wages",
+      "Fees",
+      "Other",
+      "HO Furniture",
+      "Travel & Conveyance",
+      "Zakat",
+      "Fee & Subscription",
+      "Other",
+      "Miscellaneous Expenses",
+      "Vehicle Token Tax & Others",
+      "Administrative Expenses",
+      "Selling & Distribution",
+      "Promotional & Public Relations",
+      "Selling & Distribution Expenses",
+      "Operating Expenses",
+      "Operating Profit/(Loss)",
+      "Other Income",
+      "Financial Expenses",
+      "Bank Charges",
+      "Interest",
+      "Finance Cost",
+      "Others",
+      "Profit Before Taxation",
+      "Income Tax",
+      "Net Profit After Tax",
+      "Prior Year Adjustment",
+      "Acc. Profit/(Loss) B/F (y/opening)",
+      "Profit/(Loss) C/F to B/Sheet",
+    ]);
     expect([
       ...new Set(result.headings.flatMap((heading) => heading.note ?? [])),
     ]).toEqual(["20", "21", "22", "23", "24", "25", "26", "27", "28", "29"]);
     expect(result.face?.map((line) => line.label)).toEqual([
+      "Sales - Net",
       "Cost of Sales",
       "Gross Profit/(Loss)",
       "Operating Expenses",
@@ -115,73 +144,43 @@ describe("CustomReportService", () => {
           ).id,
       );
     }
+    const codeById = new Map([...accountIdsByCode].map(([code, id]) => [id, code]));
     const template = await custom.getTemplate("PL");
-    const headingForAccount = (code: string) => {
-      const accountIdValue = accountIdsByCode.get(code)!;
-      return template.find(
-        (heading) =>
-          heading.kind === "accounts" && heading.accountIds.includes(accountIdValue),
-      );
-    };
-    const noteOf = (code: string): string | undefined => headingForAccount(code)?.note;
+    const codesOf = (id: string): string[] =>
+      (template.find((heading) => heading.id === id)?.accountIds ?? [])
+        .map((accountId) => codeById.get(accountId) ?? "")
+        .sort();
+    const excludedOf = (id: string): string[] =>
+      (template.find((heading) => heading.id === id)?.excludedAccountIds ?? [])
+        .map((accountId) => codeById.get(accountId) ?? "")
+        .sort();
 
-    // Every account prints on its own chart line, under the note the printed
-    // statement assigns that section.
-    expect(noteOf("4000")).toBe("20");
-    expect(noteOf("4100")).toBe("20");
-    expect(noteOf("512")).toBe("21");
-    expect(noteOf("511")).toBe("21");
-    expect(noteOf("514")).toBe("21");
-    expect(noteOf("520901")).toBe("21");
-    expect(noteOf("520905")).toBe("21");
-    expect(noteOf("54")).toBe("21");
-    expect(noteOf("56")).toBe("21");
-    expect(noteOf("58")).toBe("21");
-    expect(noteOf("33006")).toBe("21");
-    expect(noteOf("59")).toBe("21");
-    expect(noteOf("5203")).toBe("21");
-    expect(noteOf("34100")).toBe("21");
-    expect(noteOf("34350")).toBe("21");
-    expect(noteOf("52063")).toBe("21");
-    expect(noteOf("52")).toBe("22");
-    expect(noteOf("5205")).toBe("22");
-    expect(noteOf("5207")).toBe("22");
-    expect(noteOf("5208")).toBe("22");
-    expect(noteOf("5209")).toBe("22");
-    expect(noteOf("ACCOUNT-00017")).toBe("22");
-    expect(noteOf("6100")).toBe("23");
-    expect(noteOf("5206")).toBe("23");
-    expect(noteOf("520910")).toBe("23");
-    expect(noteOf("5210")).toBe("25");
-    expect(noteOf("52102")).toBe("25");
-    expect(noteOf("52101")).toBe("25");
-    expect(noteOf("ACCOUNT-00013")).toBe("25");
-    expect(noteOf("53")).toBe("27");
-
-    // No chart account is counted on two lines...
-    const seen = new Map<number, number>();
-    for (const heading of template) {
-      if (heading.kind !== "accounts") continue;
-      for (const accountIdValue of heading.accountIds) {
-        seen.set(accountIdValue, (seen.get(accountIdValue) ?? 0) + 1);
-      }
-    }
-    expect([...seen.values()].every((count) => count === 1)).toBe(true);
-
-    // ... and a parent heading owns only its own balance: its direct children
-    // are excluded because they print as their own chart lines. The material
-    // headings are the exception — they keep their aggregate consumption line.
-    for (const heading of template) {
-      // Only the lines the expansion generated (`a<id>`) are own-balance keys.
-      if (heading.kind !== "accounts" || !/^a\d+$/.test(heading.id)) continue;
-      const children = await ctx.db.all<{ id: number }>(
-        "SELECT id FROM accounts WHERE company_id = 1 AND parent_account_id = ?",
-        [heading.accountIds[0]!],
-      );
-      expect(new Set(heading.excludedAccountIds ?? [])).toEqual(
-        new Set(children.map((child) => child.id)),
-      );
-    }
+    expect(codesOf("sales-net")).toEqual(["4000", "4100"]);
+    expect(codesOf("discount")).toEqual(["512"]);
+    expect(codesOf("cost-of-goods-sold")).toEqual(["511"]);
+    expect(codesOf("selling-distribution")).toEqual(["5206", "6100"]);
+    expect(codesOf("promotional-public-relations")).toEqual(["520910"]);
+    expect(codesOf("utility-expense")).toEqual([
+      "520901", "520902", "520903", "520904", "540",
+    ]);
+    expect(codesOf("packing-material")).toEqual(["58"]);
+    expect(excludedOf("packing-material")).toEqual(["33006"]);
+    expect(codesOf("repair-vehicle")).toEqual(["59"]);
+    expect(excludedOf("repair-vehicle")).toEqual([
+      "34100", "34350", "34550003", "34550004", "5203", "52063", "540", "64008",
+      "ACCOUNT-00014",
+    ]);
+    expect(codesOf("salaries-wages-admin")).toEqual(["52"]);
+    expect(excludedOf("salaries-wages-admin")).toEqual([
+      "5202", "5205", "5206", "5207", "5208", "5209", "5210", "ACCOUNT-00017",
+    ]);
+    expect(codesOf("financial-expenses")).toEqual(["5210"]);
+    expect(excludedOf("financial-expenses")).toEqual([
+      "52101", "52102", "ACCOUNT-00013",
+    ]);
+    expect(codesOf("selling-distribution")).toEqual(["5206", "6100"]);
+    expect(codesOf("promotional-public-relations")).toEqual(["520910"]);
+    expect(codesOf("taxation-current")).toEqual(["53"]);
   });
 
   it("keeps parent and child amounts in one heading only", async () => {
@@ -230,26 +229,21 @@ describe("CustomReportService", () => {
     const values = Object.fromEntries(
       result.headings.map((heading) => [heading.id, heading.value]),
     );
-    const valueOfAccount = (accountIdValue: number): number | undefined =>
-      result.headings.find(
-        (heading) =>
-          heading.kind === "accounts" && heading.accountIds.includes(accountIdValue),
-      )?.value;
-    // Each chart account prints once, with its own balance.
-    expect(valueOfAccount(salary.id)).toBe(100);
-    expect(valueOfAccount(maintenance.id)).toBe(0);
-    expect(valueOfAccount(auto.id)).toBe(200);
-    expect(valueOfAccount(furniture.id)).toBe(50);
-    expect(valueOfAccount(fees.id)).toBe(60);
-    expect(valueOfAccount(interest.id)).toBe(70);
-    expect(valueOfAccount(bank.id)).toBe(30);
-    expect(valueOfAccount(otherInterest.id)).toBe(20);
-    expect(values["administrative-expenses"]).toBe(410);
-    expect(values["financial-charges"]).toBe(120);
-    // The material headings carry the manufacturing orders' consumption value;
-    // this test has no orders, so the book posting is not used there.
-    expect(values["packing-material"]).toBe(0);
-    expect(values["misc-cost"]).toBe(50);
+    expect(values).toMatchObject({
+      "salaries-wages-admin": 100,
+      "other-maintenance": 200,
+      "ho-furniture": 50,
+      fees: 60,
+      "administrative-expenses": 410,
+      "financial-expenses": 0,
+      "bank-charges": 30,
+      interest: 90,
+      "financial-charges": 120,
+      // The material headings now carry the manufacturing orders' consumption
+      // value; this test has no orders, so the book posting is not used.
+      "packing-material": 0,
+      "misc-cost": 50,
+    });
     expect(result.unassigned.value).toBe(0);
   });
 
@@ -274,8 +268,7 @@ describe("CustomReportService", () => {
     });
 
     const upgraded = await custom.getTemplate("PL");
-    // The mapped default is expanded to the chart accounts, plus the totals.
-    expect(upgraded.length).toBeGreaterThan(16);
+    expect(upgraded).toHaveLength(45);
     expect(upgraded.find((heading) => heading.id === "cost-of-sales")).toMatchObject({
       name: "Cost Total",
       note: "21",
@@ -345,153 +338,22 @@ describe("CustomReportService", () => {
     await post("2026-10-10", others.id, 10);
     await post("2026-10-10", tax.id, 30);
 
-    await custom.saveTemplate("PL", {
-      headings: [
-        { id: "sales-net", name: "Sales", kind: "accounts", accountIds: [revenue], parts: [] },
-        {
-          id: "cost-of-goods-sold",
-          name: "Cost of goods sold",
-          kind: "accounts",
-          accountIds: [costOfSales],
-          parts: [],
-        },
-        {
-          id: "cost-of-sales",
-          name: "Cost of sales",
-          kind: "subtotal",
-          accountIds: [],
-          parts: [{ headingId: "cost-of-goods-sold", sign: 1 }],
-        },
-        {
-          id: "gross-profit",
-          name: "Gross profit",
-          kind: "subtotal",
-          accountIds: [],
-          parts: [
-            { headingId: "sales-net", sign: 1 },
-            { headingId: "cost-of-sales", sign: -1 },
-          ],
-        },
-        {
-          id: "administrative-expenses",
-          name: "Administrative expenses",
-          kind: "accounts",
-          accountIds: [admin],
-          parts: [],
-        },
-        {
-          id: "selling-distribution",
-          name: "Selling & distribution",
-          kind: "accounts",
-          accountIds: [selling.id],
-          parts: [],
-        },
-        {
-          id: "operating-expenses",
-          name: "Operating expenses",
-          kind: "subtotal",
-          accountIds: [],
-          parts: [
-            { headingId: "administrative-expenses", sign: 1 },
-            { headingId: "selling-distribution", sign: 1 },
-          ],
-        },
-        {
-          id: "operating-profit",
-          name: "Operating profit",
-          kind: "subtotal",
-          accountIds: [],
-          parts: [
-            { headingId: "sales-net", sign: 1 },
-            { headingId: "cost-of-sales", sign: -1 },
-            { headingId: "operating-expenses", sign: -1 },
-          ],
-        },
-        {
-          id: "other-income",
-          name: "Other income",
-          kind: "accounts",
-          accountIds: [otherIncome.id],
-          parts: [],
-        },
-        {
-          id: "financial-charges",
-          name: "Financial charges",
-          kind: "accounts",
-          accountIds: [finance.id],
-          parts: [],
-        },
-        { id: "others", name: "Others", kind: "accounts", accountIds: [others.id], parts: [] },
-        {
-          id: "profit-before-tax",
-          name: "Profit before tax",
-          kind: "subtotal",
-          accountIds: [],
-          parts: [
-            { headingId: "sales-net", sign: 1 },
-            { headingId: "cost-of-sales", sign: -1 },
-            { headingId: "operating-expenses", sign: -1 },
-            { headingId: "other-income", sign: 1 },
-            { headingId: "financial-charges", sign: -1 },
-            { headingId: "others", sign: -1 },
-          ],
-        },
-        {
-          id: "taxation-current",
-          name: "Taxation",
-          kind: "accounts",
-          accountIds: [tax.id],
-          parts: [],
-        },
-        {
-          id: "profit-after-tax",
-          name: "Profit after tax",
-          kind: "subtotal",
-          accountIds: [],
-          parts: [
-            { headingId: "sales-net", sign: 1 },
-            { headingId: "cost-of-sales", sign: -1 },
-            { headingId: "operating-expenses", sign: -1 },
-            { headingId: "other-income", sign: 1 },
-            { headingId: "financial-charges", sign: -1 },
-            { headingId: "others", sign: -1 },
-            { headingId: "taxation-current", sign: -1 },
-          ],
-        },
-        {
-          id: "prior-year-adjustment",
-          name: "Prior year adjustment",
-          kind: "accounts",
-          accountIds: [],
-          parts: [],
-        },
-        {
-          id: "accumulated-profit-bf",
-          name: "Acc. profit B/F",
-          kind: "accounts",
-          basis: "opening",
-          accountIds: [OPENING_PROFIT_ACCOUNT_ID, retained],
-          parts: [],
-        },
-        {
-          id: "profit-cf",
-          name: "Profit C/F",
-          kind: "subtotal",
-          accountIds: [],
-          parts: [
-            { headingId: "sales-net", sign: 1 },
-            { headingId: "cost-of-sales", sign: -1 },
-            { headingId: "operating-expenses", sign: -1 },
-            { headingId: "other-income", sign: 1 },
-            { headingId: "financial-charges", sign: -1 },
-            { headingId: "others", sign: -1 },
-            { headingId: "taxation-current", sign: -1 },
-            { headingId: "prior-year-adjustment", sign: 1 },
-            { headingId: "accumulated-profit-bf", sign: 1 },
-          ],
-        },
-      ],
-    });
+    const template = await custom.getTemplate("PL");
+    const assign = (headingId: string, accountIds: number[]): void => {
+      const heading = template.find((item) => item.id === headingId);
+      if (!heading) throw new Error(`missing default heading ${headingId}`);
+      heading.accountIds = accountIds;
+    };
+    assign("sales-net", [revenue]);
+    assign("cost-of-goods-sold", [costOfSales]);
+    assign("salaries-wages-admin", [admin]);
+    assign("selling-distribution", [selling.id]);
+    assign("other-income", [otherIncome.id]);
+    assign("financial-expenses", [finance.id]);
+    assign("others", [others.id]);
+    assign("taxation-current", [tax.id]);
+    assign("accumulated-profit-bf", [OPENING_PROFIT_ACCOUNT_ID, retained]);
+    await custom.saveTemplate("PL", { headings: template });
 
     const result = await custom.build("PL", {
       from: "2026-10-01",
@@ -625,12 +487,8 @@ describe("CustomReportService", () => {
     const values = Object.fromEntries(
       result.headings.map((heading) => [heading.id, heading.value]),
     );
-    const revenueHeading = result.headings.find(
-      (heading) =>
-        heading.kind === "accounts" && heading.accountIds.includes(revenue),
-    );
-    expect(revenueHeading?.value).toBe(750);
     expect(values).toMatchObject({
+      "sales-net": 750,
       "cost-of-goods-sold": 0,
       "raw-materials": 400,
       "packing-material": 100,
@@ -824,11 +682,10 @@ describe("CustomReportService", () => {
     await seedSale();
     const csv = await custom.customCsv("PL");
     expect(csv).toContain("Custom Profit & Loss");
-    expect(csv).toContain("Sales Revenue");
-    expect(csv).toContain("Sales Returns & Allowances");
+    expect(csv).toContain("Sales - Net");
     expect(csv).toContain("Profit/(Loss) C/F to B/Sheet");
     expect(csv).toContain("Heading,Account Code,Account,Amount,Dr/Cr,Note");
-    expect(csv).toContain("Sales Revenue,,,750.00,Cr,20");
+    expect(csv).toContain("Sales - Net,,,750.00,Cr,20");
     // The amount stays numeric; the side rides in its own column.
     expect(csv).toContain("Revenue,,,750.00,Cr,");
     expect(csv).toContain("Expenses,,,500.00,Dr,");
@@ -851,14 +708,14 @@ describe("CustomReportService", () => {
     const summary = await custom.customCsv("PL", {}, false);
     // The summary is the fixed face the website shows; the full export keeps
     // the editable heading tree and prints its account rows underneath.
-    expect(summary).toContain("Sales Revenue,,,750.00,Cr,20");
+    expect(summary).toContain("Sales - Net,,,750.00,Cr,20");
     expect(full).toContain("Sales,,,750.00");
     expect(full).toMatch(/,4000,/);
     expect(summary).not.toMatch(/,4000,/);
     // The face has no footer or unassigned block, so it cannot disagree with
     // the printed statement.
     expect(summary).not.toContain("Unassigned");
-    expect(summary).not.toContain("\nRevenue,,,");
+    expect(summary).not.toContain("Revenue,,,");
   });
 
   it("uses the same printed face in the all-reports CSV", async () => {
@@ -867,7 +724,7 @@ describe("CustomReportService", () => {
     const csv = await reports.exportAllCsv({}, face);
 
     expect(csv).toContain("Description,Amount,Dr/Cr,Note");
-    expect(csv).toContain("Sales Revenue,750.00,Cr,20");
+    expect(csv).toContain("Sales - Net,750.00,Cr,20");
     expect(csv).toContain("Profit/(Loss) C/F to B/Sheet");
     expect(csv).not.toContain("Revenue (net of returns)");
   });
@@ -875,6 +732,7 @@ describe("CustomReportService", () => {
   it("bolds the proper section headings in the default template", async () => {
     const template = await custom.getTemplate("PL");
     const boldOf = (id: string) => template.find((heading) => heading.id === id)?.bold;
+    expect(boldOf("sales-net")).toBe(true);
     expect(boldOf("cost-of-sales")).toBe(true);
     expect(boldOf("gross-profit")).toBe(true);
     expect(boldOf("profit-cf")).toBe(true);
@@ -956,7 +814,7 @@ describe("custom report routes", () => {
     const initialBody = (await initial.json()) as {
       headings: Array<{ id: string; excludedAccountIds?: number[] }>;
     };
-    expect(initialBody.headings).toHaveLength(46);
+    expect(initialBody.headings).toHaveLength(45);
 
     const roundTrip = await fetch(`${baseUrl}/api/reports/custom/pl`, {
       method: "PUT",
@@ -967,7 +825,7 @@ describe("custom report routes", () => {
     const roundTripBody = (await roundTrip.json()) as {
       headings: Array<{ id: string; note?: string; excludedAccountIds?: number[] }>;
     };
-    expect(roundTripBody.headings).toHaveLength(initialBody.headings.length);
+    expect(roundTripBody.headings).toHaveLength(45);
     expect(
       roundTripBody.headings.find((heading) => heading.id === "packing-material")
         ?.excludedAccountIds?.length,

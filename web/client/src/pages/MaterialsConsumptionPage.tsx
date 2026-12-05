@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, ApiError } from "../api";
+import { saveBlob } from "../lib/download";
 import { money } from "../lib/format";
 import { usePageVisible } from "../lib/pageVisibility";
 import type { MaterialsConsumption, TagConsumption } from "../types";
@@ -33,6 +34,7 @@ export default function MaterialsConsumptionPage() {
   const [tagReport, setTagReport] = useState<TagConsumption | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [exporting, setExporting] = useState(false);
   const [includeOpening, setIncludeOpening] = useState(false);
   // Which formula the page is showing: the periodic balance one, what the
   // production and packing orders actually consumed, or that consumption
@@ -109,6 +111,23 @@ export default function MaterialsConsumptionPage() {
   const consumedOf = (row: MaterialsConsumption["rows"][number]): number =>
     includeOpening ? row.consumed : row.consumed - row.opening;
 
+  /** The By tag tab as a workbook: tag summary, raw items, untagged packing. */
+  async function exportByTag(): Promise<void> {
+    setExporting(true);
+    setError(null);
+    try {
+      const suffix = [from, to].filter(Boolean).join("_to_") || "all-posted";
+      saveBlob(
+        await api.consumptionByTagXlsx(from || undefined, to || undefined),
+        `consumption-by-tag_${suffix}.xlsx`,
+      );
+    } catch (err) {
+      setError(message(err, "Excel export failed."));
+    } finally {
+      setExporting(false);
+    }
+  }
+
   return (
     <div className="card">
       <div className="row" style={{ alignItems: "flex-end", flexWrap: "wrap" }}>
@@ -153,6 +172,17 @@ export default function MaterialsConsumptionPage() {
             onChange={(event) => setTo(event.target.value)}
           />
         </div>
+        {basis === "tag" && (
+          <div>
+            <button
+              type="button"
+              onClick={() => void exportByTag()}
+              disabled={exporting || !tagReport}
+            >
+              {exporting ? "Preparing…" : "Export Excel"}
+            </button>
+          </div>
+        )}
         {basis === "periodic" && (
           <div>
             <label htmlFor="consumption-opening" style={{ display: "block" }}>

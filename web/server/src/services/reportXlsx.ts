@@ -1254,6 +1254,138 @@ export class ReportXlsx {
   }
 
   /**
+   * Consumption by item tag, in the three tables the report's By tag tab
+   * prints: the tag summary, every raw material item by item, and the packing
+   * materials carrying no tag. The rows come from the same ReportService call
+   * the screen uses, so a workbook cannot disagree with it.
+   */
+  async tagConsumption(options: DateRangeOptions): Promise<XlsxFile> {
+    const report = await this.reports.tagConsumption(
+      options.from ?? undefined,
+      options.to ?? undefined,
+    );
+    const period = periodLabel(options.from, options.to);
+    const untagged = report.untaggedPackingMaterials.reduce(
+      (sum, item) => ({ quantity: sum.quantity + item.quantity, value: sum.value + item.value }),
+      { quantity: 0, value: 0 },
+    );
+
+    /** One item table: the items, then their total. An empty period prints a note. */
+    const itemSheet = (
+      sheet: string,
+      title: string,
+      items: typeof report.rawMaterials,
+      totalLabel: string,
+      totalQuantity: number,
+      totalValue: number,
+      empty: string,
+    ): SheetSpec => ({
+      data: [
+        ...heading(title, period),
+        [text("Item", HEADER), text("Quantity consumed", HEADER), text("Value consumed", HEADER)],
+        ...(items.length === 0
+          ? [[text(empty, MUTED)] as Cell[]]
+          : items.map(
+              (item): Cell[] => [
+                text(item.itemName),
+                quantity(item.quantity),
+                money(item.value),
+              ],
+            )),
+        ...(items.length === 0
+          ? []
+          : [
+              [
+                text(totalLabel, TOTAL),
+                quantity(totalQuantity, TOTAL),
+                money(totalValue, TOTAL),
+              ] as Cell[],
+            ]),
+      ],
+      sheet,
+      columns: [{ width: 40 }, { width: 18 }, { width: 18 }],
+      stickyRowsCount: 6,
+    });
+
+    return {
+      fileName: `consumption-by-tag_${periodSlug(options.from, options.to)}.xlsx`,
+      buffer: await this.write([
+        {
+          data: [
+            ...heading("Materials Consumption — by tag", period),
+            [
+              text("Tag", HEADER),
+              text("Items", HEADER),
+              text("Raw materials (RM)", HEADER),
+              text("Packing materials (PM)", HEADER),
+              text("Total", HEADER),
+              text("RM qty", HEADER),
+              text("PM qty", HEADER),
+            ],
+            ...report.rows.map(
+              (row): Cell[] => [
+                text(row.tag ?? "Untagged"),
+                quantity(row.items),
+                money(row.rawMaterials),
+                money(row.packingMaterials),
+                money(row.total),
+                quantity(row.rawQuantity),
+                quantity(row.packingQuantity),
+              ],
+            ),
+            [
+              text("Total", TOTAL),
+              quantity(report.total.items, TOTAL),
+              money(report.total.rawMaterials, TOTAL),
+              money(report.total.packingMaterials, TOTAL),
+              money(report.total.total, TOTAL),
+              quantity(report.total.rawQuantity, TOTAL),
+              quantity(report.total.packingQuantity, TOTAL),
+            ],
+            [],
+            [
+              text(
+                "An item carrying several tags is counted under each of them, so the tag rows can add up to more than the Total.",
+                MUTED,
+              ),
+            ],
+          ],
+          sheet: "By tag",
+          columns: [
+            { width: 30 },
+            { width: 8 },
+            { width: 18 },
+            { width: 18 },
+            { width: 16 },
+            { width: 12 },
+            { width: 12 },
+          ],
+          stickyRowsCount: 6,
+          orientation: "landscape",
+        },
+        itemSheet(
+          "Raw materials",
+          "Raw materials consumed — by item",
+          report.rawMaterials,
+          "Total raw materials",
+          report.total.rawQuantity,
+          report.total.rawMaterials,
+          "No raw material was consumed in this period.",
+        ),
+        itemSheet(
+          "Untagged packing",
+          "Untagged packing materials — by item",
+          report.untaggedPackingMaterials,
+          "Total untagged packing materials",
+          untagged.quantity,
+          untagged.value,
+          "Every packing material consumed in this period carries a tag.",
+        ),
+      ]),
+    };
+  }
+
+  /**
    * One workbook holding the four period reports, one sheet each — the Excel
    * counterpart of reportService.exportAllCsv(). The balance sheet is printed
    * as at the period end, exactly like that CSV.

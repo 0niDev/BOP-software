@@ -1921,6 +1921,12 @@ export function createApp(
     sendXlsx(res, file.fileName, file.buffer);
   });
 
+  app.get("/api/reports/consumption-by-tag.xlsx", requireAuth, async (req, res) => {
+    const { from, to } = dateRangeQuery(req);
+    const file = await reportXlsx.tagConsumption({ from, to });
+    sendXlsx(res, file.fileName, file.buffer);
+  });
+
   app.get("/api/reports/production-packing.xlsx", requireAuth, async (req, res) => {
     const { from, to } = dateRangeQuery(req);
     const file = await reportXlsx.productionPacking({ from, to });

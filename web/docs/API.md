@@ -438,6 +438,7 @@ Download variants (same query parameters):
 | `/api/reports/trial-balance.xlsx` | Excel workbook, one sheet |
 | `/api/reports/profit-and-loss.xlsx`, `/api/reports/balance-sheet.xlsx`, `/api/reports/cash-book.xlsx` | Excel workbook, one sheet |
 | `/api/reports/party-ledger.xlsx?partyId=` | Excel workbook for one party |
+| `/api/reports/consumption-by-tag.xlsx` | Consumption by tag: tag summary, raw materials by item, untagged packing materials by item (three sheets) |
 | `/api/reports/export-all.xlsx` | One workbook with trial balance, P&L, balance sheet and cash book sheets |
 | `/api/reports/chart-of-accounts.pdf` | Chart of accounts PDF, `application/pdf` |
 

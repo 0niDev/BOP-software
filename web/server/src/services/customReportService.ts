@@ -123,9 +123,7 @@ const SETTING_KEYS: Record<CustomReportKind, string> = {
   BS: "custom_bs_report",
 };
 
-export const MAX_CUSTOM_HEADINGS = 250;
-/** Template version; older saved P&L defaults are replaced by the CoA layout. */
-const PL_TEMPLATE_VERSION = 2;
+export const MAX_CUSTOM_HEADINGS = 50;
 const MAX_HEADING_NAME = 80;
 const MAX_HEADING_ID = 40;
 const MAX_NOTE = 20;
@@ -155,128 +153,6 @@ function asRecord(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : null;
-}
-
-/**
- * The P&L shows the chart of accounts, not renamed buckets: every heading that
- * sums more than one account becomes one heading per account, named exactly as
- * the account is named in the chart, and valuing only that account's own
- * balance (its children become their own headings too, so nothing counts
- * twice). Material headings keep their aggregate line because their value is
- * the order-consumption figure, not a ledger balance.
- */
-function expandPlHeadings(
-  headings: readonly CustomHeading[],
-  accounts: readonly AccountRow[],
-): CustomHeading[] {
-  const byId = new Map(accounts.map((account) => [account.id, account]));
-  const childrenByParent = new Map<number, AccountRow[]>();
-  for (const account of accounts) {
-    if (account.account_type !== "REVENUE" && account.account_type !== "EXPENSE") continue;
-    const parent = account.parent_account_id;
-    if (parent == null || parent === account.id) continue;
-    const siblings = childrenByParent.get(parent) ?? [];
-    siblings.push(account);
-    childrenByParent.set(parent, siblings);
-  }
-  for (const siblings of childrenByParent.values()) siblings.sort(byAccountCode);
-
-  const hasAncestorIn = (accountId: number, set: ReadonlySet<number>): boolean => {
-    const seen = new Set<number>([accountId]);
-    let parent = byId.get(accountId)?.parent_account_id ?? null;
-    while (parent != null && !seen.has(parent)) {
-      if (set.has(parent)) return true;
-      seen.add(parent);
-      parent = byId.get(parent)?.parent_account_id ?? null;
-    }
-    return false;
-  };
-  /** The accounts a heading covers, the same rule the renderer applies. */
-  const coveredIds = (heading: CustomHeading): number[] => {
-    const selected = new Set(heading.accountIds);
-    const excluded = new Set(heading.excludedAccountIds ?? []);
-    const covered = new Set<number>();
-    const addSubtree = (accountId: number): void => {
-      if (excluded.has(accountId) || covered.has(accountId)) return;
-      covered.add(accountId);
-      for (const child of childrenByParent.get(accountId) ?? []) addSubtree(child.id);
-    };
-    for (const accountId of selected) {
-      if (hasAncestorIn(accountId, selected) || hasAncestorIn(accountId, excluded)) continue;
-      addSubtree(accountId);
-    }
-    return [...covered].sort((a, b) =>
-      compareAccountCode(byId.get(a)?.account_code ?? "", byId.get(b)?.account_code ?? ""),
-    );
-  };
-
-  const expanded = new Map<string, string[]>();
-  const usedIds = new Set(headings.map((heading) => heading.id));
-  const out: CustomHeading[] = [];
-  for (const heading of headings) {
-    const keepAsIs =
-      heading.kind !== "accounts" ||
-      heading.basis === "opening" ||
-      heading.accountIds.length === 0 ||
-      MATERIAL_HEADING_IDS.includes(heading.id);
-    if (keepAsIs) {
-      // The material buckets keep their aggregate line but still wear the name
-      // the chart gives the account.
-      const root =
-        heading.kind === "accounts" && MATERIAL_HEADING_IDS.includes(heading.id)
-          ? byId.get(heading.accountIds[0] ?? -1)
-          : undefined;
-      out.push(root ? { ...heading, name: root.account_name } : heading);
-      continue;
-    }
-    const accountIds = coveredIds(heading);
-    if (accountIds.length === 0) {
-      out.push(heading);
-      continue;
-    }
-    // A single account keeps its heading but is named as the chart names it.
-    if (accountIds.length === 1) {
-      const account = byId.get(accountIds[0]!);
-      out.push(account ? { ...heading, name: account.account_name } : heading);
-      continue;
-    }
-    const replacements: string[] = [];
-    for (const accountId of accountIds) {
-      const account = byId.get(accountId);
-      if (!account) continue;
-      let id = `a${accountId}`;
-      if (usedIds.has(id)) id = `${heading.id.slice(0, 32)}-${accountId}`;
-      usedIds.add(id);
-      replacements.push(id);
-      const childIds = (childrenByParent.get(accountId) ?? []).map((child) => child.id);
-      out.push({
-        id,
-        name: account.account_name,
-        ...(heading.note ? { note: heading.note } : {}),
-        kind: "accounts",
-        accountIds: [accountId],
-        ...(childIds.length > 0 ? { excludedAccountIds: childIds } : {}),
-        parts: [],
-      });
-    }
-    expanded.set(heading.id, replacements);
-  }
-
-  // Subtotals keep adding the same accounts, now one part per account heading.
-  for (const heading of out) {
-    if (heading.kind !== "subtotal") continue;
-    const parts: CustomHeadingPart[] = [];
-    for (const part of heading.parts) {
-      const replacements = expanded.get(part.headingId);
-      if (!replacements) {
-        parts.push(part);
-        continue;
-      }
-      for (const id of replacements) parts.push({ headingId: id, sign: part.sign });
-    }
-    heading.parts = dedupeParts(parts);
-  }
-  return out;
 }
 
 function dedupeParts(parts: readonly CustomHeadingPart[]): CustomHeadingPart[] {
@@ -435,7 +311,7 @@ function defaultTemplate(kind: CustomReportKind, accounts: readonly AccountRow[]
     ["others", -1],
   ];
 
-  return expandPlHeadings([
+  return [
     // Sales - Net = printed 411 Sales Revenue + 421 Sales Returns & Allowances.
     { ...account("sales-net", "Sales - Net", "20", ["4000", "4100"]), bold: true },
     ...costCategories,
@@ -488,7 +364,7 @@ function defaultTemplate(kind: CustomReportKind, accounts: readonly AccountRow[]
       ["prior-year-adjustment", 1],
       ["accumulated-profit-bf", 1],
     ]),
-  ], accounts);
+  ];
 }
 
 /**
@@ -819,66 +695,6 @@ function upgradeLegacyDefault(
   });
 }
 
-/**
- * The mapped P&L default saved before version 2, when each heading named a
- * bucket instead of the chart accounts inside it. An untouched saved copy is
- * replaced by the chart-of-accounts layout; a user-edited one is kept.
- */
-const MAPPED_DEFAULT_PL_IDS = [
-  "sales-net",
-  "discount",
-  "cost-of-goods-sold",
-  "waste",
-  "utility-expense",
-  "advertisement",
-  "other-cost",
-  "raw-materials",
-  "packing-material",
-  "misc-cost",
-  "repair-vehicle",
-  "depreciation",
-  "salaries-wages-mfg",
-  "repair-maintenance",
-  "insurance",
-  "cost-of-sales",
-  "gross-profit",
-  "salaries-wages-admin",
-  "fees",
-  "other-maintenance",
-  "ho-furniture",
-  "travel-conveyance",
-  "zakat",
-  "fee-subscription",
-  "other-overhead",
-  "misc-admin",
-  "vehicle-token-tax",
-  "administrative-expenses",
-  "selling-distribution",
-  "promotional-public-relations",
-  "selling-distribution-expenses",
-  "operating-expenses",
-  "operating-profit",
-  "other-income",
-  "financial-expenses",
-  "bank-charges",
-  "interest",
-  "financial-charges",
-  "others",
-  "profit-before-tax",
-  "taxation-current",
-  "profit-after-tax",
-  "prior-year-adjustment",
-  "accumulated-profit-bf",
-  "profit-cf",
-];
-
-function isMappedDefaultTemplate(headings: readonly CustomHeading[]): boolean {
-  return (
-    headings.length === MAPPED_DEFAULT_PL_IDS.length &&
-    headings.every((heading, index) => heading.id === MAPPED_DEFAULT_PL_IDS[index])
-  );
-}
-
 /** The old three-line balance sheet, replaced by the classified headings. */
 function isLegacyBsTemplate(headings: readonly CustomHeading[]): boolean {
   const ids = ["assets", "liabilities", "equity"];
@@ -971,12 +787,6 @@ export class CustomReportService {
       SETTINGS_GROUP,
     );
     const saved = readTemplate(stored, kind, accounts);
-    const record = asRecord(stored);
-    const version = typeof record?.version === "number" ? record.version : 0;
-    // An untouched pre-version-2 P&L default moves to the CoA layout.
-    if (saved && kind === "PL" && version < PL_TEMPLATE_VERSION) {
-      if (isMappedDefaultTemplate(saved)) return defaultTemplate("PL", accounts);
-    }
     if (saved && kind === "PL" && isLegacyDefaultTemplate(saved)) {
       return upgradeLegacyDefault(saved, accounts);
     }
@@ -992,7 +802,7 @@ export class CustomReportService {
     await this.settings.setSetting(
       this.companyId,
       SETTING_KEYS[kind],
-      { version: PL_TEMPLATE_VERSION, headings },
+      { headings },
       SETTINGS_GROUP,
     );
     return headings;
@@ -1336,9 +1146,6 @@ export class CustomReportService {
         ): void => {
           const result = accountResults.get(id);
           if (!result) return;
-          // Name the line as the chart names the account, not as a bucket.
-          const accountName = accountsById.get(result.accountIds[0] ?? -1)?.account_name;
-          const lineName = accountName ?? label;
           const amount = toStorage(value);
           const rows: CustomReportRow[] =
             amount === 0
@@ -1347,7 +1154,7 @@ export class CustomReportService {
                   {
                     accountId: 0,
                     code: "",
-                    name: lineName,
+                    name: label,
                     depth: 0,
                     value: amount,
                     side: sideOf(value),

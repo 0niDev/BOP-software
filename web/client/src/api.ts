@@ -1071,6 +1071,8 @@ export const api = {
     requestBlob(`/api/reports/profit-and-loss.xlsx${periodQuery(from, to)}`),
   productionPackingXlsx: (from?: string, to?: string) =>
     requestBlob(`/api/reports/production-packing.xlsx${periodQuery(from, to)}`),
+  consumptionByTagXlsx: (from?: string, to?: string) =>
+    requestBlob(`/api/reports/consumption-by-tag.xlsx${periodQuery(from, to)}`),
   bomsXlsx: () => requestBlob("/api/reports/boms.xlsx"),
   exportAllXlsx: (
     from?: string,

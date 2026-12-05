@@ -1,8 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { strFromU8, unzipSync } from "fflate";
 import { insertRow } from "../src/repositories/base.js";
 import { AccountingService } from "../src/services/accountingService.js";
 import { PurchaseInvoiceService } from "../src/services/purchaseInvoiceService.js";
 import { ReportService } from "../src/services/reportService.js";
+import { ReportXlsx } from "../src/services/reportXlsx.js";
 import { accountId, freshDb, type TestContext } from "./helpers/db.js";
 
 let ctx: TestContext;
@@ -680,5 +682,44 @@ describe("ReportService.tagConsumption", () => {
     expect(later.total.total).toBe(50);
     // The item is tagged, so it is in the tag row, not the untagged list.
     expect(later.untaggedPackingMaterials).toEqual([]);
+  });
+});
+
+describe("ReportXlsx.tagConsumption", () => {
+  it("prints the tag summary and both item tables from the same figures", async () => {
+    const bottleId = await makeItem("PACK-2", "PET Bottle", "PACKING_MATERIAL");
+    await tagItem(rawItemId, "powder");
+    await tagItem(bottleId, "bottle");
+    await consumeOrder("production", rawItemId, "2026-11-10", 4, 50, "PO-00030");
+    await consumeOrder("packing", bottleId, "2026-11-11", 10, 5, "PCO-00030");
+    await consumeOrder("packing", packingItemId, "2026-11-12", 2, 25, "PCO-00031");
+
+    const file = await new ReportXlsx(ctx.db).tagConsumption({
+      from: "2026-11-01",
+      to: "2026-11-30",
+    });
+    expect(file.fileName).toBe("consumption-by-tag_2026-11-01_to_2026-11-30.xlsx");
+
+    const files = unzipSync(new Uint8Array(file.buffer));
+    const workbook = strFromU8(files["xl/workbook.xml"]!);
+    expect([...workbook.matchAll(/<sheet [^>]*name="([^"]*)"/g)].map((match) => match[1])).toEqual([
+      "By tag",
+      "Raw materials",
+      "Untagged packing",
+    ]);
+
+    const shared = strFromU8(files["xl/sharedStrings.xml"]!);
+    expect(shared).toContain("powder");
+    expect(shared).toContain("bottle");
+    expect(shared).toContain("Test Raw Material");
+    expect(shared).toContain("Test Packing Box");
+    expect(shared).toContain("Total raw materials");
+    expect(shared).toContain("Total untagged packing materials");
+
+    // The tag sheet carries each tag's value and the once-only period total:
+    // 200 raw under powder, 50 packing under bottle, 50 untagged packing.
+    const tagSheet = strFromU8(files["xl/worksheets/sheet1.xml"]!);
+    expect(tagSheet).toContain("<v>200</v>");
+    expect(tagSheet).toContain("<v>300</v>");
   });
 });
