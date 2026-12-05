@@ -18,6 +18,10 @@ import {
   type TrialBalanceRow,
 } from "./accountingService.js";
 import { compareAccountCode, layoutTrialBalance } from "./trialBalanceLayout.js";
+import {
+  MATERIAL_HEADING_IDS,
+  costOfRevenueAccountIds,
+} from "./costOfRevenue.js";
 import type { PlFaceLine } from "./plFace.js";
 import { bsFaceLines, type BsFace } from "./bsFace.js";
 
@@ -377,15 +381,135 @@ export class ReportService {
       if (itemType === "RAW_MATERIAL") row.purchasedValue = materials.rawPurchase;
       if (itemType === "PACKING_MATERIAL") row.purchasedValue = materials.packingPurchase;
     }
-    const totalDebit = rows.reduce((acc, r) => acc.plus(r.closingDebit), new Decimal(0));
-    const totalCredit = rows.reduce((acc, r) => acc.plus(r.closingCredit), new Decimal(0));
+    const cost = await this.costOfRevenue(rows, from, to);
+    // Note 21 prints as one line; its accounts leave the list and one grouped
+    // row takes their place. The inventory offset keeps the sheet balanced: the
+    // P&L values materials consumed by order, the books carry the periodic COGS.
+    const out: TrialBalanceRow[] = [];
+    let openingNet = new Decimal(0);
+    for (const row of rows) {
+      if (cost.accounts.has(row.accountId)) {
+        openingNet = openingNet.plus(
+          new Decimal(row.openingDebit).minus(new Decimal(row.openingCredit)),
+        );
+        continue;
+      }
+      out.push(row);
+    }
+    if (cost.accounts.size > 0) {
+      const total = new Decimal(cost.total);
+      const closingNet = openingNet.plus(total);
+      out.push({
+        accountId: 0,
+        accountCode: "",
+        displayCode: "",
+        accountName: "Cost of Revenue (note 21)",
+        accountType: "EXPENSE",
+        parentAccountId: null,
+        openingDebit: toStorage(Decimal.max(openingNet, 0)),
+        openingCredit: toStorage(Decimal.max(openingNet.negated(), 0)),
+        debit: toStorage(Decimal.max(total, 0)),
+        credit: toStorage(Decimal.max(total.negated(), 0)),
+        closingDebit: toStorage(Decimal.max(closingNet, 0)),
+        closingCredit: toStorage(Decimal.max(closingNet.negated(), 0)),
+      });
+      await this.restateFinishedGoods(out, new Decimal(cost.book).minus(total));
+    }
+    const totalDebit = out.reduce((acc, r) => acc.plus(r.closingDebit), new Decimal(0));
+    const totalCredit = out.reduce((acc, r) => acc.plus(r.closingCredit), new Decimal(0));
     return {
-      rows,
+      rows: out,
       totalDebit: toStorage(totalDebit),
       totalCredit: toStorage(totalCredit),
       balanced: totalDebit.minus(totalCredit).abs().lessThan(new Decimal("0.01")),
       materials,
     };
+  }
+
+  /**
+   * Note 21 "Cost of Revenue": its ledger value and the figure it should print.
+   * The material headings take the order-consumption value instead of the
+   * periodic book COGS, exactly as the printed P&L face does; the rest of the
+   * group keeps its ledger value.
+   */
+  private async costOfRevenue(
+    rows: readonly TrialBalanceRow[],
+    from: string | null,
+    to: string | null,
+  ): Promise<{
+    total: number;
+    book: number;
+    accounts: Set<number>;
+    materialAccounts: Set<number>;
+    consumption: OrderConsumptionValue;
+  }> {
+    const accounts = await new AccountRepository(this.db).listForCompany(this.companyId, false);
+    const byHeading = costOfRevenueAccountIds(accounts);
+    const valueById = new Map<number, Decimal>();
+    for (const row of rows) {
+      valueById.set(row.accountId, new Decimal(row.debit).minus(new Decimal(row.credit)));
+    }
+
+    let book = new Decimal(0);
+    let bookMaterial = new Decimal(0);
+    const covered = new Set<number>();
+    const material = new Set<number>();
+    for (const [headingId, ids] of byHeading) {
+      const isMaterial = MATERIAL_HEADING_IDS.includes(headingId);
+      for (const accountId of ids) {
+        covered.add(accountId);
+        const value = valueById.get(accountId) ?? new Decimal(0);
+        book = book.plus(value);
+        if (isMaterial) {
+          material.add(accountId);
+          bookMaterial = bookMaterial.plus(value);
+        }
+      }
+    }
+    const consumption = await this.orderConsumption(from, to);
+    return {
+      total: toStorage(book.minus(bookMaterial).plus(consumption.total)),
+      book: toStorage(book),
+      accounts: covered,
+      materialAccounts: material,
+      consumption,
+    };
+  }
+
+  /** Put note 21's variance against the contractual COGS on finished goods. */
+  private async restateFinishedGoods(rows: TrialBalanceRow[], offset: Decimal): Promise<void> {
+    if (offset.isZero()) return;
+    const code = SystemAccountCodes.INVENTORY_FINISHED_GOODS;
+    let index = rows.findIndex((row) => row.accountCode === code);
+    if (index < 0) {
+      const account = await new AccountRepository(this.db).findByCode(code, this.companyId);
+      if (!account) return;
+      rows.push({
+        accountId: account.id,
+        accountCode: account.account_code,
+        displayCode: account.account_code,
+        accountName: account.account_name,
+        accountType: account.account_type,
+        parentAccountId: account.parent_account_id,
+        openingDebit: 0,
+        openingCredit: 0,
+        debit: 0,
+        credit: 0,
+        closingDebit: 0,
+        closingCredit: 0,
+      });
+      index = rows.length - 1;
+    }
+    const row = { ...rows[index]! };
+    if (offset.greaterThan(0)) {
+      row.debit = toStorage(new Decimal(row.debit).plus(offset));
+      row.closingDebit = toStorage(new Decimal(row.closingDebit).plus(offset));
+    } else {
+      const amount = offset.negated();
+      row.credit = toStorage(new Decimal(row.credit).plus(amount));
+      row.closingCredit = toStorage(new Decimal(row.closingCredit).plus(amount));
+    }
+    rows[index] = row;
   }
 
   /**
@@ -1035,6 +1159,64 @@ export class ReportService {
       });
     }
     return usage;
+  }
+
+  /**
+   * The same order consumption, spread over the twelve months of `year` so the
+   * expense chart's material rows carry the note-21 figure month by month.
+   */
+  private async orderConsumptionByMonth(
+    year: number,
+    from: string | null,
+    to: string | null,
+  ): Promise<{ raw: number[]; packing: number[] }> {
+    const raw = new Array<number>(12).fill(0);
+    const packing = new Array<number>(12).fill(0);
+    const start = from && from > CONSUMPTION_CUTOVER_DATE ? from : CONSUMPTION_CUTOVER_DATE;
+    const end = to || null;
+    if (end !== null && end < CONSUMPTION_CUTOVER_DATE) return { raw, packing };
+
+    const rows = await this.db.all<{ item_type: string; month: number; value: number }>(
+      `SELECT i.item_type,
+              CAST(strftime('%m', c.manufacturing_date) AS INTEGER) - 1 AS month,
+              ROUND(SUM(c.quantity_consumed * c.unit_cost), 2) AS value
+         FROM (
+           SELECT po.id AS order_id, po.manufacturing_date, pc.component_item_id,
+                  pc.quantity_consumed, pc.unit_cost
+             FROM production_consumption pc
+             JOIN production_orders po ON po.id = pc.production_order_id
+            WHERE po.company_id = ?
+           UNION ALL
+           SELECT pk.id, pk.manufacturing_date, kc.component_item_id,
+                  kc.quantity_consumed, kc.unit_cost
+             FROM packing_consumption kc
+             JOIN packing_orders pk ON pk.id = kc.packing_order_id
+            WHERE pk.company_id = ?
+         ) c
+         JOIN items i ON i.id = c.component_item_id
+        WHERE i.company_id = ?
+          AND c.manufacturing_date >= ?
+          AND (? IS NULL OR c.manufacturing_date <= ?)
+          AND strftime('%Y', c.manufacturing_date) = ?
+          AND i.item_type IN ('RAW_MATERIAL', 'PACKING_MATERIAL')
+        GROUP BY i.item_type, month`,
+      [
+        this.companyId,
+        this.companyId,
+        this.companyId,
+        start,
+        end,
+        end,
+        String(year),
+      ],
+    );
+    for (const row of rows) {
+      const index = Number(row.month);
+      if (index < 0 || index > 11) continue;
+      const target = row.item_type === "RAW_MATERIAL" ? raw : packing;
+      target[index] = toStorage(round2((target[index] ?? 0) + Number(row.value ?? 0)));
+    }
+    return { raw, packing };
   }
 
   /**
@@ -1890,9 +2072,11 @@ export class ReportService {
    *
    * Cost of Goods Sold is not printed as one lump: it is broken out by where
    * the cost came from (finished goods sold, materials consumed, an inventory
-   * rebuild, anything else), so the reader can see what the sales actually
-   * cost. Every cash payment to a supplier in the period is listed too, one
-   * line per payment, and counts in the total.
+   * Cost of Goods Sold is valued the way the printed P&L note 21 values it:
+   * materials consumed by the production and packing orders, not the periodic
+   * book COGS. The two material rows stand in for those accounts; every cash
+   * payment to a supplier in the period is listed too, one line per payment,
+   * and counts in the total.
    *
    * Each row also carries its period movement split into the twelve calendar
    * months of the report year — the monthly columns of the printed expense
@@ -1906,6 +2090,7 @@ export class ReportService {
     });
     const year = await this.expenseReportYear(from, to);
     const monthlyByAccount = await this.expenseMonthlyMovement(year, from, to);
+    const cost = await this.costOfRevenue(tbRows, from ?? null, to ?? null);
 
     const depthById = new Map<number, number>();
     const byId = new Map(tbRows.map((row) => [row.accountId, row]));
@@ -1928,6 +2113,8 @@ export class ReportService {
     const accountRows: ExpenseReportRow[] = [];
     for (const row of tbRows) {
       if (row.accountType !== "EXPENSE") continue;
+      // The material accounts are printed as consumed-by-order rows below.
+      if (cost.materialAccounts.has(row.accountId)) continue;
       const monthly = monthlyByAccount.get(row.accountId) ?? new Array(12).fill(0);
       const amount = toStorage(new Decimal(row.debit).minus(row.credit));
       // An account can close the period at zero and still have spent money in
@@ -1941,10 +2128,6 @@ export class ReportService {
         debit: row.debit,
         credit: row.credit,
       };
-      if (row.accountCode === SystemAccountCodes.COST_OF_GOODS_SOLD) {
-        accountRows.push(...(await this.cogsBreakdown(row, base, year, from, to)));
-        continue;
-      }
       accountRows.push({
         key: `account-${row.accountId}`,
         accountId: row.accountId,
@@ -1954,6 +2137,45 @@ export class ReportService {
         monthly,
         ...base,
       });
+    }
+
+    if (cost.materialAccounts.size > 0) {
+      const monthly = await this.orderConsumptionByMonth(year, from ?? null, to ?? null);
+      const materialRow = (
+        key: string,
+        code: string,
+        name: string,
+        amount: number,
+        monthlyValues: number[],
+      ): ExpenseReportRow => ({
+        key,
+        accountId: 0,
+        kind: "COGS",
+        code,
+        accountCode: code,
+        name,
+        level: 1,
+        amount,
+        monthly: monthlyValues,
+        debit: toStorage(Decimal.max(amount, 0)),
+        credit: toStorage(Decimal.max(-amount, 0)),
+      });
+      accountRows.push(
+        materialRow(
+          "cogs-raw-materials",
+          "5002",
+          "Raw materials consumed (orders)",
+          cost.consumption.rawMaterials,
+          monthly.raw,
+        ),
+        materialRow(
+          "cogs-packing-materials",
+          "5001",
+          "Packing materials consumed (orders)",
+          cost.consumption.packingMaterials,
+          monthly.packing,
+        ),
+      );
     }
     accountRows.sort((a, b) => compareAccountCode(a.code, b.code));
 
@@ -1977,102 +2199,6 @@ export class ReportService {
         payments.reduce((sum, row) => sum.plus(row.amount), new Decimal(0)),
       ),
     };
-  }
-
-  /** The COGS sources, in the order the report prints them. */
-  private static readonly COGS_SOURCES: Array<{ source: string; label: string; test: RegExp }> = [
-    { source: "FINISHED_GOODS", label: "Finished goods", test: /FINISHED_GOOD/i },
-    {
-      source: "MATERIALS_CONSUMED",
-      label: "Materials consumed",
-      test: /materials consumed|october cogs/i,
-    },
-    { source: "INVENTORY_REBUILD", label: "Inventory rebuild", test: /rebuild/i },
-  ];
-
-  /**
-   * The Cost of Goods Sold account, split by the source of each posted line:
-   * the finished-goods cost booked with a sale (and its returns), the periodic
-   * materials-consumption entries, the inventory rebuild, and whatever is left.
-   * The components add back up to the account's own period movement.
-   */
-  private async cogsBreakdown(
-    account: TrialBalanceRow,
-    base: { code: string; accountCode: string; level: number; debit: number; credit: number },
-    year: number,
-    from?: string | null,
-    to?: string | null,
-  ): Promise<ExpenseReportRow[]> {
-    const lines = await this.db.all<{
-      source_table: string | null;
-      description: string | null;
-      entry_year: string;
-      month: number;
-      debit: number;
-      credit: number;
-    }>(
-      `SELECT je.source_table, jel.description,
-              strftime('%Y', je.entry_date) AS entry_year,
-              CAST(strftime('%m', je.entry_date) AS INTEGER) - 1 AS month,
-              ROUND(SUM(jel.debit), 2) AS debit,
-              ROUND(SUM(jel.credit), 2) AS credit
-         FROM journal_entry_lines jel
-         JOIN journal_entries je ON je.id = jel.journal_entry_id
-        WHERE jel.account_id = ? AND je.company_id = ? AND je.is_posted = 1
-          AND (? IS NULL OR date(je.entry_date) >= date(?))
-          AND (? IS NULL OR date(je.entry_date) <= date(?))
-        GROUP BY je.source_table, jel.description, entry_year, month`,
-      [account.accountId, this.companyId, from ?? null, from ?? null, to ?? null, to ?? null],
-    );
-
-    const buckets = new Map<
-      string,
-      { label: string; amount: number; debit: number; credit: number; monthly: number[] }
-    >();
-    for (const line of lines) {
-      const text = `${line.source_table ?? ""} ${line.description ?? ""}`;
-      const source =
-        ReportService.COGS_SOURCES.find((candidate) => candidate.test.test(text)) ?? {
-          source: "OTHER",
-          label: "Other",
-          test: /$^/,
-        };
-      const found = buckets.get(source.source) ?? {
-        label: `${account.accountName} — ${source.label}`,
-        amount: 0,
-        debit: 0,
-        credit: 0,
-        monthly: new Array(12).fill(0),
-      };
-      const debit = Number(line.debit ?? 0);
-      const credit = Number(line.credit ?? 0);
-      found.amount = toStorage(round2(found.amount + debit - credit));
-      found.debit = toStorage(round2(found.debit + debit));
-      found.credit = toStorage(round2(found.credit + credit));
-      const index = Number(line.month);
-      if (String(line.entry_year) === String(year) && index >= 0 && index <= 11) {
-        found.monthly[index] = toStorage(round2((found.monthly[index] ?? 0) + debit - credit));
-      }
-      buckets.set(source.source, found);
-    }
-
-    const order = [...ReportService.COGS_SOURCES.map((source) => source.source), "OTHER"];
-    return [...buckets.entries()]
-      .sort(([a], [b]) => order.indexOf(a) - order.indexOf(b))
-      .filter(([, value]) => value.amount !== 0 || value.monthly.some((amount) => amount !== 0))
-      .map(([source, value]) => ({
-        key: `cogs-${source}`,
-        accountId: account.accountId,
-        kind: "COGS",
-        code: base.code,
-        accountCode: base.accountCode,
-        name: value.label,
-        level: base.level,
-        amount: value.amount,
-        monthly: value.monthly,
-        debit: value.debit,
-        credit: value.credit,
-      }));
   }
 
   /**

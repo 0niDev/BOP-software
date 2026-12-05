@@ -23,6 +23,7 @@ import {
   type TrialBalanceRow,
 } from "./accountingService.js";
 import { csvEscape, ReportService } from "./reportService.js";
+import { COST_OF_REVENUE_SPECS, MATERIAL_HEADING_IDS } from "./costOfRevenue.js";
 import { compareAccountCode } from "./trialBalanceLayout.js";
 import { resolvePlFace, type PlFaceLine } from "./plFace.js";
 import {
@@ -115,13 +116,6 @@ export interface OrderConsumptionOverride {
   packingMaterials: number;
   total: number;
 }
-
-/** Default headings whose book value the order-consumption figure replaces. */
-const MATERIAL_HEADING_IDS = [
-  "cost-of-goods-sold",
-  "raw-materials",
-  "packing-material",
-] as const;
 
 const SETTINGS_GROUP = "REPORTS";
 const SETTING_KEYS: Record<CustomReportKind, string> = {
@@ -268,43 +262,9 @@ function defaultTemplate(kind: CustomReportKind, accounts: readonly AccountRow[]
     ];
   }
 
-  const costCategories: CustomHeading[] = [
-    account("discount", "Discount", "21", ["512"]),
-    account("cost-of-goods-sold", "Cost of Goods Sold", "21", ["511"]),
-    account("waste", "Waste", "21", ["514"]),
-    account(
-      "utility-expense",
-      "Utility Expense",
-      "21",
-      ["520901", "520902", "520903", "520904", "540"],
-    ),
-    account("advertisement", "Advertisement", "21", ["520905"]),
-    account("other-cost", "Other Expenses", "21", ["54"]),
-    account("raw-materials", "Raw Materials", "21", ["56"]),
-    account("packing-material", "Packing Material", "21", ["58"], ["33006"]),
-    account("misc-cost", "Miscellaneous Expenses", "21", ["33006"]),
-    account(
-      "repair-vehicle",
-      "Repair Vehicle",
-      "21",
-      ["59"],
-      [
-        "540",
-        "5203",
-        "34100",
-        "34350",
-        "52063",
-        "64008",
-        "ACCOUNT-00014",
-        "34550003",
-        "34550004",
-      ],
-    ),
-    account("depreciation", "Depreciation", "21", ["5203"]),
-    account("salaries-wages-mfg", "Salaries & Wages", "21", ["34100"]),
-    account("repair-maintenance", "Repair & Maintenance", "21", ["34350"]),
-    account("insurance", "Insurance", "21", ["52063"]),
-  ];
+  const costCategories: CustomHeading[] = COST_OF_REVENUE_SPECS.map((spec) =>
+    account(spec.id, spec.name, spec.note, [...spec.codes], [...(spec.excludedCodes ?? [])]),
+  );
   const costParts = costCategories.map((heading): [string, 1] => [heading.id, 1]);
 
   const adminCategories: CustomHeading[] = [

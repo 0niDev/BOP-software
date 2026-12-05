@@ -1465,6 +1465,14 @@ export default function TrialBalancePage({ section = "reports" }: { section?: Re
             </tfoot>
           )}
         </table>
+        {tb && (
+          <p style={{ opacity: 0.7, fontSize: 12, marginBottom: 0 }}>
+            Cost of Revenue prints as one line, grouped by the P&amp;L note 21 accounts. Materials
+            are valued the way the note values them — consumed by the production and packing
+            orders — and the difference from the book cost is carried on Finished Goods (1220)
+            so the sheet still balances.
+          </p>
+        )}
         {tb?.materials && (
           <div style={{ marginTop: 20 }}>
             <h3 style={{ margin: "0 0 6px" }}>Material summary</h3>
@@ -1888,11 +1896,12 @@ export default function TrialBalancePage({ section = "reports" }: { section?: Re
           </button>
         </div>
         <p style={{ opacity: 0.7, fontSize: 12, marginBottom: 12 }}>
-          Every expense account with movement in the period, at the same display codes and
-          figures as the trial balance's Expenses section, spread across the months of the
-          report year ({expenseReport ? expenseReport.year : new Date().getFullYear()}).
-          Cost of Goods Sold is split by cost source, and every payment to a supplier is
-          listed on its own line. Leave the dates empty for all posted entries.
+          Every expense account with movement in the period, at the same display codes as the
+          trial balance, spread across the months of the report year (
+          {expenseReport ? expenseReport.year : new Date().getFullYear()}). Note 21's materials
+          print as consumed by the production and packing orders, so the note 21 rows add up to
+          the trial balance's Cost of Revenue line, and every payment to a supplier is listed on
+          its own line. Leave the dates empty for all posted entries.
         </p>
         {expenseLoaded && expenseReport && (
           <table>

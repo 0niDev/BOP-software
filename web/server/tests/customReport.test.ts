@@ -498,6 +498,16 @@ describe("CustomReportService", () => {
     });
     // The printed face reports the same material value as the notes.
     expect(result.face?.find((line) => line.headingId === "cost-of-sales")?.value).toBe(550);
+
+    // The trial balance prints note 21 as one grouped line with that same value,
+    // and carries the difference against the books on finished goods.
+    const tb = await reports.trialBalance({ from: "2026-11-01", to: "2026-11-30" });
+    const grouped = tb.rows.find((row) => row.accountName === "Cost of Revenue (note 21)")!;
+    expect(grouped.debit - grouped.credit).toBe(550);
+    expect(tb.rows.some((row) => row.accountCode === "514")).toBe(false);
+    const finished = tb.rows.find((row) => row.accountCode === "1220")!;
+    expect(finished.credit).toBe(500);
+    expect(tb.balanced).toBe(true);
   });
 
   it("counts a picked parent and its sub-accounts once", async () => {

@@ -684,7 +684,7 @@ describe("ReportService", () => {
     expect(all.total).toBe(4400);
   });
 
-  it("splits cost of goods sold by source and lists supplier payments", async () => {
+  it("lists cost of goods sold by account and lists supplier payments", async () => {
     await seedActivity();
     await payments.paySupplier({
       supplierId: ctx.ids.supplierId,
@@ -695,19 +695,15 @@ describe("ReportService", () => {
 
     const report = await reports.expenseReport("2026-10-01", "2026-10-31");
 
-    // COGS is no longer one lump: its parts add back up to the account.
+    // This chart has no note-21 account codes (511, 56, 58), so the trial
+    // balance cannot group them and the expense report keeps COGS as one
+    // account row instead of the consumed-by-order rows.
     const tb = await reports.trialBalance({ from: "2026-10-01", to: "2026-10-31" });
     const cogs = tb.rows.find((row) => row.accountCode === "5000")!;
-    const cogsRows = report.rows.filter((row) => row.kind === "COGS");
-    expect(cogsRows.length).toBeGreaterThan(0);
-    expect(cogsRows.every((row) => row.accountId === cogs.accountId)).toBe(true);
-    expect(cogsRows.reduce((sum, row) => sum + row.amount, 0)).toBeCloseTo(
-      cogs.debit - cogs.credit,
-      2,
-    );
-    expect(report.rows.some((row) => row.kind === "ACCOUNT" && row.accountId === cogs.accountId)).toBe(
-      false,
-    );
+    expect(report.rows.some((row) => row.kind === "COGS")).toBe(false);
+    expect(
+      report.rows.some((row) => row.kind === "ACCOUNT" && row.accountId === cogs.accountId),
+    ).toBe(true);
 
     // The payment is its own line, landed in October, and in the total.
     const paymentRow = report.rows.find((row) => row.kind === "SUPPLIER_PAYMENT")!;
