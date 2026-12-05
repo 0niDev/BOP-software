@@ -702,7 +702,17 @@ export default function JournalVouchersPage() {
           <tbody>
             {visible.map((entry) => (
               <tr key={entry.id}>
-                <td>{entry.voucher_number}</td>
+                <td>
+                  {entry.voucher_number}
+                  {entry.is_system === 1 && (
+                    <span
+                      className="badge badge-system"
+                      title="Posted by a data-correction script, not typed by a user"
+                    >
+                      System
+                    </span>
+                  )}
+                </td>
                 <td>{formatDate(entry.entry_date)}</td>
                 <td>{entry.narration ?? "—"}</td>
                 <td>{entry.reference_no ?? "—"}</td>

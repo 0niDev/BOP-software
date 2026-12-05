@@ -193,12 +193,13 @@ describe("ReportService.materialsConsumption", () => {
     expect(tb.rows.find((row) => row.accountCode === "1210")?.usedValue).toBe(50);
   });
 
-  it("counts a journal voucher posted to the inventory account as a purchase", async () => {
+  it("does not count a journal voucher as a material purchase", async () => {
     await buy(rawItemId, 10, 50, "2026-11-08");
     await buy(packingItemId, 4, 25, "2026-11-08");
 
-    // Material bought without a purchase bill: the debit lands on the account
-    // through a journal voucher, so it belongs in the purchase figure.
+    // A journal voucher that debits inventory is a stock movement, not a bill:
+    // counting it would inflate the purchase memo (and disagree with the
+    // materials-consumption report, which values purchases from invoices).
     await accounting.postJournalEntry({
       voucherType: "JOURNAL",
       entryDate: "2026-11-12",
@@ -238,11 +239,25 @@ describe("ReportService.materialsConsumption", () => {
       ],
     });
 
+    // A consumption correction returning over-issued material to the shelf is
+    // the same kind of voucher (MFG-CONSUMPTION-FIX-B6 in the real books).
+    await accounting.postJournalEntry({
+      voucherType: "JOURNAL",
+      entryDate: "2026-11-14",
+      narration: "Consumption corrected on a production order",
+      referenceNo: "MFG-CONSUMPTION-FIX-1",
+      lines: [
+        { accountId: await accountId(ctx.db, "1200"), debit: 400 },
+        { accountId: await accountId(ctx.db, "1220"), credit: 400 },
+      ],
+    });
+
     const tb = await reports.trialBalance({ from: "2026-11-01", to: "2026-11-30" });
-    expect(tb.materials.rawPurchase).toBe(800);
-    expect(tb.materials.packingPurchase).toBe(170);
-    expect(tb.rows.find((row) => row.accountCode === "1200")?.purchasedValue).toBe(800);
-    expect(tb.rows.find((row) => row.accountCode === "1210")?.purchasedValue).toBe(170);
+    // Only the invoices are purchases: 10 × 50 raw, 4 × 25 packing.
+    expect(tb.materials.rawPurchase).toBe(500);
+    expect(tb.materials.packingPurchase).toBe(100);
+    expect(tb.rows.find((row) => row.accountCode === "1200")?.purchasedValue).toBe(500);
+    expect(tb.rows.find((row) => row.accountCode === "1210")?.purchasedValue).toBe(100);
   });
 
   it("keeps stock corrections and inventory rebuilds out of the purchase figure", async () => {

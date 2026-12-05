@@ -179,7 +179,10 @@ export class JournalRepository {
     let sql = `
       SELECT je.id, je.voucher_number, je.entry_date, je.narration, je.reference_no,
              COALESCE(SUM(jel.debit), 0) AS total_debit,
-             COUNT(jel.id) AS line_count
+             COUNT(jel.id) AS line_count,
+             -- Vouchers posted by a data-correction script have no user; the
+             -- screen tags them so nobody mistakes them for a typed voucher.
+             CASE WHEN je.created_by IS NULL THEN 1 ELSE 0 END AS is_system
         FROM journal_entries je
         LEFT JOIN journal_entry_lines jel ON jel.journal_entry_id = je.id
        WHERE je.company_id = ? AND je.voucher_type = 'JOURNAL'

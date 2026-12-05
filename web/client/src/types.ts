@@ -341,6 +341,8 @@ export interface ManualJournalEntry {
   reference_no: string | null;
   total_debit: number;
   line_count: number;
+  /** 1 when a data-correction script posted it (no user), 0 when a user typed it. */
+  is_system: number;
 }
 
 export interface JournalEntryLine {

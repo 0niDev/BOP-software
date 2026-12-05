@@ -554,7 +554,7 @@ function GroupedTbRows({ group, showUnpriced, showStock, showBalances }: Grouped
                 ) : used != null ? (
                   <>
                     {row.purchasedValue != null &&
-                      memoRow(`${row.accountId}-purchases`, "Purchases (invoices + JVs)", row.purchasedValue, true)}
+                      memoRow(`${row.accountId}-purchases`, "Purchases (invoices)", row.purchasedValue, true)}
                     {memoRow(`${row.accountId}-used`, "Consumed by orders", used, true)}
                     {showStock && hasStock && memoRow(`${row.accountId}-stock`, "In stock", stockTotal, true)}
                     {tags.map((tag) =>
@@ -1527,8 +1527,8 @@ export default function TrialBalancePage({ section = "reports" }: { section?: Re
               <tbody>
                 {(
                   [
-                    ["Raw Material Purchase (invoices + JVs)", tb.materials.rawPurchase, false],
-                    ["Packing Material Purchase (invoices + JVs)", tb.materials.packingPurchase, false],
+                    ["Raw Material Purchase (invoices)", tb.materials.rawPurchase, false],
+                    ["Packing Material Purchase (invoices)", tb.materials.packingPurchase, false],
                     ["Raw Material Consumed", tb.materials.rawConsumed, true],
                     ["Packing Material Consumed", tb.materials.packingConsumed, true],
                   ] as Array<[string, number, boolean]>

@@ -866,6 +866,15 @@ tr.heading-plain td {
   background: var(--badge-bg);
   color: var(--badge-text);
 }
+/* Marks a voucher posted by a data-correction script rather than a user. */
+.badge-system {
+  margin-left: 6px;
+  background: color-mix(in srgb, var(--amber) 20%, transparent);
+  color: var(--amber-ink);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  font-size: 11px;
+}
 
 /* -------------------------------------------------------- dashboard parts */
 

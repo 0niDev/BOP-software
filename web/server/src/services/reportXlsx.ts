@@ -1703,7 +1703,7 @@ export class ReportXlsx {
               : used != null
                 ? [
                     ...(row.purchasedValue != null
-                      ? [memo("↳ Purchases (invoices + JVs)", row.purchasedValue)]
+                      ? [memo("↳ Purchases (invoices)", row.purchasedValue)]
                       : []),
                     memo("↳ Consumed by orders", used),
                     ...(showStock && tags.length > 0 ? [memo("↳ In stock", stock)] : []),
@@ -1761,8 +1761,8 @@ export class ReportXlsx {
       [text("MATERIAL SUMMARY (INFORMATIONAL)", SECTION)],
       ...(
         [
-          ["Raw Material Purchase (invoices + JVs)", report.materials.rawPurchase, false],
-          ["Packing Material Purchase (invoices + JVs)", report.materials.packingPurchase, false],
+          ["Raw Material Purchase (invoices)", report.materials.rawPurchase, false],
+          ["Packing Material Purchase (invoices)", report.materials.packingPurchase, false],
           ["Raw Material Consumed", report.materials.rawConsumed, true],
           ["Packing Material Consumed", report.materials.packingConsumed, true],
         ] as Array<[string, number, boolean]>

@@ -29,8 +29,8 @@ import { bsFaceLines, type BsFace } from "./bsFace.js";
 /** Informational material figures shown beside the trial balance; never in its totals. */
 export interface MaterialSummary {
   /**
-   * Purchase-invoice lines plus journal-voucher debits to the inventory account,
-   * split by item type.
+   * Purchase-invoice line totals, split by item type. Stock corrections and
+   * journal-voucher movements are not purchases and are left out.
    */
   rawPurchase: number;
   packingPurchase: number;
@@ -620,14 +620,13 @@ export class ReportService {
   }
 
   /**
-   * What came into the raw and packing material accounts in the period, by item
-   * type: purchase-invoice lines plus journal vouchers booked straight to the
-   * inventory account (a purchase with no bill behind it). Voucher debits are
-   * read from the ledger, so the figure keeps tying to the account ledger a user
-   * exports; stock returned from a reopened production order is not a purchase
-   * and stays out, and neither is a stock correction or inventory rebuild —
-   * those restate the account to the count, so counting them as stock coming in
-   * would inflate purchases by their own amount.
+   * What the purchase invoices brought into the raw and packing material
+   * accounts in the period, by item type. Only the invoice lines count: a
+   * journal voucher that debits an inventory account is a stock movement or a
+   * correction (opening stock, a consumption true-up, an inventory rebuild), so
+   * treating its debit as a purchase inflates the figure — often doubles it.
+   * This is the same definition the materials-consumption report uses for its
+   * purchases column, so the two reports cannot disagree.
    */
   private async materialPurchases(
     from: string | null,
@@ -647,38 +646,6 @@ export class ReportService {
     );
     const map = new Map<string, number>();
     for (const row of rows) map.set(row.item_type, toStorage(round2(Number(row.value ?? 0))));
-
-    // Journal vouchers posted to the inventory account itself (the debit side of
-    // a hand-written purchase entry) count as purchases too. The account code is
-    // what maps a voucher line back to its item type.
-    const vouchers = await this.db.all<{ account_code: string; value: number }>(
-      `SELECT a.account_code, ROUND(SUM(jel.debit), 2) value
-         FROM journal_entry_lines jel
-         JOIN journal_entries je ON je.id = jel.journal_entry_id
-         JOIN accounts a ON a.id = jel.account_id
-        WHERE je.company_id = ? AND je.is_posted = 1
-          AND je.voucher_type = 'JOURNAL'
-          AND COALESCE(je.reference_no, '') NOT LIKE '%STOCK-CORR%'
-          AND COALESCE(je.reference_no, '') NOT LIKE '%REBUILD%'
-          AND a.account_code IN (?, ?)
-          AND (? IS NULL OR date(je.entry_date) >= date(?))
-          AND (? IS NULL OR date(je.entry_date) <= date(?))
-        GROUP BY a.id`,
-      [
-        this.companyId,
-        SystemAccountCodes.INVENTORY_RAW_MATERIALS,
-        SystemAccountCodes.INVENTORY_PACKING_MATERIALS,
-        from,
-        from,
-        to,
-        to,
-      ],
-    );
-    for (const row of vouchers) {
-      const itemType = INVENTORY_ITEM_TYPE_BY_CODE[row.account_code];
-      if (!itemType) continue;
-      map.set(itemType, toStorage(round2((map.get(itemType) ?? 0) + Number(row.value ?? 0))));
-    }
     return map;
   }
 
@@ -2787,7 +2754,7 @@ export class ReportService {
     }
     const lines: string[] = [];
     if (row.purchasedValue != null) {
-      lines.push(line("↳ Purchases (invoices + JVs)", row.purchasedValue));
+      lines.push(line("↳ Purchases (invoices)", row.purchasedValue));
     }
     if (row.usedValue != null) {
       lines.push(line("↳ Consumed by orders", row.usedValue));
@@ -2812,8 +2779,8 @@ export class ReportService {
     return [
       "",
       ["", escape("MATERIAL SUMMARY (INFORMATIONAL)"), ...Array(7).fill("")].join(","),
-      line("Raw Material Purchase (invoices + JVs)", materials.rawPurchase),
-      line("Packing Material Purchase (invoices + JVs)", materials.packingPurchase),
+      line("Raw Material Purchase (invoices)", materials.rawPurchase),
+      line("Packing Material Purchase (invoices)", materials.packingPurchase),
       line("Raw Material Consumed", materials.rawConsumed),
       line("Packing Material Consumed", materials.packingConsumed),
     ];
