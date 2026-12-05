@@ -735,6 +735,40 @@ export interface ExpenseReportResult {
   reconciliation: ExpenseReconciliation;
 }
 
+/** One account head's manual journal-voucher movement in a period. */
+export interface JournalVoucherHeadRow {
+  accountId: number;
+  accountCode: string;
+  /** Hierarchical display code the trial balance prints (111, 5231…). */
+  displayCode: string;
+  name: string;
+  accountType: AccountType;
+  /** Chart-of-accounts level: 1 for a root. */
+  level: number;
+  parentAccountId: number | null;
+  /** Amount sent to this head (debits). */
+  debit: number;
+  /** Amount received from this head (credits). */
+  credit: number;
+  /** Movement through the head, debit + credit. */
+  total: number;
+  /** Manual vouchers with at least one line on this account. */
+  voucherCount: number;
+}
+
+/** Manual journal vouchers (JV-) of a period, summed per account head. */
+export interface JournalVoucherReportResult {
+  from: string | null;
+  to: string | null;
+  rows: JournalVoucherHeadRow[];
+  totalDebit: number;
+  totalCredit: number;
+  /** Movement through every head, debit + credit. */
+  total: number;
+  /** Manual vouchers dated inside the period. */
+  voucherCount: number;
+}
+
 export interface LedgerEntry {
   date: string;
   voucherNumber: string;

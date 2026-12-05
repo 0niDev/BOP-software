@@ -17,6 +17,7 @@ import {
   type DateRangeOptions,
   type TrialBalanceRow,
 } from "./accountingService.js";
+import { assignDisplayCodes } from "./displayCodes.js";
 import { compareAccountCode, layoutTrialBalance } from "./trialBalanceLayout.js";
 import {
   MATERIAL_HEADING_IDS,
@@ -320,6 +321,44 @@ export interface ExpenseReportResult {
   partyPaymentsTotal: number;
   /** Cash and bank movement, split by source, for tying to the cash book. */
   reconciliation: ExpenseReconciliation;
+}
+
+/**
+ * One account head's manual journal-voucher movement in a period. Rows are the
+ * accounts the voucher lines actually hit — a heading's own postings are never
+ * mixed into its children.
+ */
+export interface JournalVoucherHeadRow {
+  accountId: number;
+  accountCode: string;
+  /** Hierarchical display code (1 / 11 / 111), as the trial balance prints it. */
+  displayCode: string;
+  name: string;
+  accountType: AccountType;
+  /** Chart-of-accounts level: 1 for a root. */
+  level: number;
+  parentAccountId: number | null;
+  /** Amount sent to this head (debits). */
+  debit: number;
+  /** Amount received from this head (credits). */
+  credit: number;
+  /** Movement through the head, debit + credit. */
+  total: number;
+  /** Manual vouchers with at least one line on this account. */
+  voucherCount: number;
+}
+
+/** Manual journal vouchers (JV-) of a period, summed per account head. */
+export interface JournalVoucherReportResult {
+  from: string | null;
+  to: string | null;
+  rows: JournalVoucherHeadRow[];
+  totalDebit: number;
+  totalCredit: number;
+  /** Movement through every head, debit + credit. */
+  total: number;
+  /** Manual vouchers dated inside the period. */
+  voucherCount: number;
 }
 
 /** One posted line of a chart account's sub-ledger, with the account it hit. */
@@ -1954,6 +1993,126 @@ export class ReportService {
       grandTotal = grandTotal.plus(value);
     }
     return { parties: [...parties.values()], grandTotal: toStorage(grandTotal) };
+  }
+
+  /**
+   * Manual journal vouchers (JV-) for a period, summed per account head: the
+   * total debited to each head (money sent to it), the total credited (money
+   * received from it) and how many vouchers touched it. Postings to a heading
+   * and to its children stay separate rows, so nothing is counted twice.
+   *
+   * Only manual vouchers are included. Expenses, banking, assets and the
+   * month-end stock corrections also post `JOURNAL`-type entries, but each is
+   * its own document with its own report; `source_table = 'journal_entries'`
+   * (a manual voucher pointing at itself) is the discriminator.
+   */
+  async journalVoucherReport(
+    from?: string,
+    to?: string,
+  ): Promise<JournalVoucherReportResult> {
+    const accounts = await new AccountRepository(this.db).listForCompany(
+      this.companyId,
+      false,
+    );
+    const byId = new Map(accounts.map((account) => [account.id, account]));
+    const displayCodes = assignDisplayCodes(
+      accounts.map((account) => ({
+        id: account.id,
+        parentAccountId: account.parent_account_id ?? null,
+        accountCode: account.account_code,
+        isActive: account.is_active === 1,
+      })),
+    );
+    const levelOf = (accountId: number): number => {
+      let level = 1;
+      const seen = new Set<number>([accountId]);
+      let current = byId.get(accountId);
+      while (
+        current?.parent_account_id != null &&
+        byId.has(current.parent_account_id) &&
+        !seen.has(current.parent_account_id)
+      ) {
+        seen.add(current.parent_account_id);
+        level += 1;
+        current = byId.get(current.parent_account_id);
+      }
+      return level;
+    };
+
+    const where = [
+      "je.company_id = ?",
+      "je.voucher_type = 'JOURNAL'",
+      "je.source_table = 'journal_entries'",
+      "je.is_posted = 1",
+    ];
+    const params: Array<string | number> = [this.companyId];
+    if (from) {
+      where.push("je.entry_date >= ?");
+      params.push(from);
+    }
+    if (to) {
+      where.push("je.entry_date <= ?");
+      params.push(to);
+    }
+    const scope = where.join(" AND ");
+
+    const lines = await this.db.all<{
+      account_id: number;
+      debit: number;
+      credit: number;
+      voucher_count: number;
+    }>(
+      `SELECT jel.account_id,
+              COALESCE(SUM(jel.debit), 0) AS debit,
+              COALESCE(SUM(jel.credit), 0) AS credit,
+              COUNT(DISTINCT je.id) AS voucher_count
+         FROM journal_entry_lines jel
+         JOIN journal_entries je ON je.id = jel.journal_entry_id
+        WHERE ${scope}
+        GROUP BY jel.account_id`,
+      params,
+    );
+    const counted = await this.db.get<{ voucher_count: number }>(
+      `SELECT COUNT(DISTINCT je.id) AS voucher_count
+         FROM journal_entries je
+        WHERE ${scope}`,
+      params,
+    );
+
+    const rows = lines
+      .map((line): JournalVoucherHeadRow | null => {
+        const account = byId.get(line.account_id);
+        if (!account) return null;
+        const debit = toStorage(round2(Number(line.debit)));
+        const credit = toStorage(round2(Number(line.credit)));
+        return {
+          accountId: account.id,
+          accountCode: account.account_code,
+          displayCode: displayCodes.get(account.id) ?? account.account_code,
+          name: account.account_name,
+          accountType: account.account_type,
+          level: levelOf(account.id),
+          parentAccountId: account.parent_account_id ?? null,
+          debit,
+          credit,
+          total: toStorage(round2(debit + credit)),
+          voucherCount: Number(line.voucher_count),
+        };
+      })
+      .filter((row): row is JournalVoucherHeadRow => row !== null)
+      .sort((a, b) => compareAccountCode(a.accountCode, b.accountCode));
+
+    const totalDebit = toStorage(round2(rows.reduce((sum, row) => sum + row.debit, 0)));
+    const totalCredit = toStorage(round2(rows.reduce((sum, row) => sum + row.credit, 0)));
+    return {
+      from: from ?? null,
+      to: to ?? null,
+      rows,
+      totalDebit,
+      totalCredit,
+      total: toStorage(round2(totalDebit + totalCredit)),
+      voucherCount: Number(counted?.voucher_count ?? 0),
+    };
   }
 
   /**

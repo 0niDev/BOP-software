@@ -32,6 +32,7 @@ import type {
   ExpenseResult,
   JournalEntryDetail,
   JournalEntryResult,
+  JournalVoucherReportResult,
   ManualJournalEntry,
   Item,
   ItemConsumption,
@@ -997,6 +998,11 @@ export const api = {
     const suffix = params.toString();
     return request<ExpenseReportResult>(`/api/reports/expenses${suffix ? `?${suffix}` : ""}`);
   },
+  /** Manual JVs of a period, summed per account head. */
+  journalVoucherReport: (from?: string, to?: string) =>
+    request<JournalVoucherReportResult>(
+      `/api/reports/journal-vouchers${periodQuery(from, to)}`,
+    ),
   partyLedgerAll: (from?: string, to?: string, showOpening = false, type?: PartyType) => {
     const params = new URLSearchParams();
     if (from) params.set("from", from);

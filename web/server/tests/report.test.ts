@@ -72,6 +72,46 @@ describe("ReportService", () => {
     expect(early.rows.find((row) => row.accountCode === "1220")?.soldValue).toBeCloseTo(750, 2);
   });
 
+  it("sums manual journal vouchers per account head for a month", async () => {
+    const accounting = new AccountingService(ctx.db);
+    const cash = await accountId(ctx.db, "1000");
+    const expense = await accountId(ctx.db, "6000");
+
+    for (const amount of [100_000, 100_000, 100_000, 100_000, 200_000]) {
+      await accounting.createManualJournal({
+        entryDate: "2026-11-10",
+        narration: "Head office expense",
+        lines: [
+          { accountId: expense, debit: amount },
+          { accountId: cash, credit: amount },
+        ],
+      });
+    }
+    // A voucher in another month must stay out of November.
+    await accounting.createManualJournal({
+      entryDate: "2026-10-31",
+      lines: [
+        { accountId: expense, debit: 500 },
+        { accountId: cash, credit: 500 },
+      ],
+    });
+
+    const report = await reports.journalVoucherReport("2026-11-01", "2026-11-30");
+    const expenseRow = report.rows.find((row) => row.accountId === expense);
+    expect(expenseRow?.debit).toBeCloseTo(600_000, 2);
+    expect(expenseRow?.credit).toBe(0);
+    expect(expenseRow?.total).toBeCloseTo(600_000, 2);
+    expect(expenseRow?.voucherCount).toBe(5);
+
+    const cashRow = report.rows.find((row) => row.accountId === cash);
+    expect(cashRow?.credit).toBeCloseTo(600_000, 2);
+
+    expect(report.voucherCount).toBe(5);
+    expect(report.totalDebit).toBeCloseTo(600_000, 2);
+    expect(report.totalCredit).toBeCloseTo(600_000, 2);
+    expect(report.total).toBeCloseTo(1_200_000, 2);
+  });
+
   it("produces a balance sheet that balances after trading activity", async () => {
     await seedActivity();
     const sheet = await reports.balanceSheet();

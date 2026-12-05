@@ -1739,6 +1739,12 @@ export function createApp(
     res.json(await reports.expenseReport(from, to));
   });
 
+  /** Manual journal vouchers of a period, summed per account head. */
+  app.get("/api/reports/journal-vouchers", requireAuth, async (req, res) => {
+    const { from, to } = dateRangeQuery(req);
+    res.json(await reports.journalVoucherReport(from, to));
+  });
+
   app.get("/api/reports/party-ledger-all", requireAuth, async (req, res) => {
     const { from, to } = dateRangeQuery(req);
     const showOpening = req.query.showOpening === "1" || req.query.showOpening === "true";

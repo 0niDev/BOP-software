@@ -8,7 +8,7 @@ import { saveBlob } from "../lib/download";
 import { formatDate, moneySide, sideOf } from "../lib/format";
 import { usePageVisible } from "../lib/pageVisibility";
 import { exportPeriods } from "../lib/periods";
-import type { Account, AccountLedger, AccountLedgerRow, AccountType, AllPartyLedgers, BalanceSheet, CustomReport, CustomReportKind, CustomerRecoveryResult, ExpenseReportResult, LedgerEntry, Party, PartyBalance, PartyLedgerWithBalance, PartyProductSales, PartyType, ProfitAndLoss, TrialBalance, TrialBalanceRow } from "../types";
+import type { Account, AccountLedger, AccountLedgerRow, AccountType, AllPartyLedgers, BalanceSheet, CustomReport, CustomReportKind, CustomerRecoveryResult, ExpenseReportResult, JournalVoucherReportResult, LedgerEntry, Party, PartyBalance, PartyLedgerWithBalance, PartyProductSales, PartyType, ProfitAndLoss, TrialBalance, TrialBalanceRow } from "../types";
 
 /** Chart-of-accounts order: assets, liabilities, equity, revenue, expenses. */
 const COA_ORDER: AccountType[] = ["ASSET", "LIABILITY", "EQUITY", "REVENUE", "EXPENSE"];
@@ -698,6 +698,7 @@ export default function TrialBalancePage({ section = "reports" }: { section?: Re
   const showCash = showAll || section === "report-cash-book";
   const showRecovery = showAll || section === "report-customer-recovery";
   const showExpenseReport = showAll || section === "report-expenses";
+  const showJv = showAll || section === "report-journal-vouchers";
   const showExport = showAll || section === "report-export";
   const showPeriod = showListing || showTb || showPl || showBs;
 
@@ -763,6 +764,13 @@ export default function TrialBalancePage({ section = "reports" }: { section?: Re
   const [expenseLoaded, setExpenseLoaded] = useState(false);
   const [expenseBusy, setExpenseBusy] = useState(false);
 
+  // Manual JVs for a period, summed per account head.
+  const [jvFrom, setJvFrom] = useState("");
+  const [jvTo, setJvTo] = useState("");
+  const [jvReport, setJvReport] = useState<JournalVoucherReportResult | null>(null);
+  const [jvLoaded, setJvLoaded] = useState(false);
+  const [jvBusy, setJvBusy] = useState(false);
+
   const [allPartyLedgers, setAllPartyLedgers] = useState<AllPartyLedgers | null>(null);
   const [allFrom, setAllFrom] = useState("");
   const [allTo, setAllTo] = useState("");
@@ -800,6 +808,7 @@ export default function TrialBalancePage({ section = "reports" }: { section?: Re
   // Quick month jump in the report period card (custom dates still win).
   const months = exportPeriods("Monthly");
   const selectedMonth = months.find((month) => month.from === from && month.to === to);
+  const jvMonth = months.find((month) => month.from === jvFrom && month.to === jvTo);
 
   async function loadReports(next?: { from?: string; to?: string; asAt?: string }): Promise<void> {
     const f = next?.from ?? from;
@@ -853,6 +862,13 @@ export default function TrialBalancePage({ section = "reports" }: { section?: Re
     void loadExpenseReport();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pageVisible, showExpenseReport]);
+
+  // The JV report also opens on all manual vouchers until a month is picked.
+  useEffect(() => {
+    if (!pageVisible || !showJv) return;
+    void loadJournalVouchers();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pageVisible, showJv]);
 
   // The picker's list only matters on this section, so it loads on demand.
   useEffect(() => {
@@ -932,6 +948,23 @@ export default function TrialBalancePage({ section = "reports" }: { section?: Re
       setError(errorMessage(err, "Failed to load the expense report."));
     } finally {
       setExpenseBusy(false);
+    }
+  }
+
+  async function loadJournalVouchers(next?: { from: string; to: string }): Promise<void> {
+    const nextFrom = next?.from ?? jvFrom;
+    const nextTo = next?.to ?? jvTo;
+    setJvBusy(true);
+    setError(null);
+    try {
+      setJvReport(
+        await api.journalVoucherReport(nextFrom || undefined, nextTo || undefined),
+      );
+      setJvLoaded(true);
+    } catch (err) {
+      setError(errorMessage(err, "Failed to load the journal voucher report."));
+    } finally {
+      setJvBusy(false);
     }
   }
 
@@ -2009,6 +2042,87 @@ export default function TrialBalancePage({ section = "reports" }: { section?: Re
               </tbody>
             </table>
           </>
+        )}
+      </div>
+      )}
+
+      {showJv && (
+      <div className="card" id="report-journal-vouchers">
+        <h2>Journal Vouchers{jvReport ? ` (${jvReport.voucherCount})` : ""}</h2>
+        <div className="row" style={{ flexWrap: "wrap" }}>
+          <div>
+            <label>Month</label>
+            <SearchableSelect
+              value={jvMonth?.from ?? ""}
+              onChange={(next) => {
+                const month = months.find((period) => period.from === next);
+                if (!month) return;
+                setJvFrom(month.from);
+                setJvTo(month.to);
+                void loadJournalVouchers({ from: month.from, to: month.to });
+              }}
+              placeholder="Jump to month…"
+              emptyText="No matching month"
+              options={months.map((period) => ({ value: period.from, label: period.label }))}
+            />
+          </div>
+          <div>
+            <label>From</label>
+            <input type="date" value={jvFrom} onChange={(e) => setJvFrom(e.target.value)} />
+          </div>
+          <div>
+            <label>To</label>
+            <input type="date" value={jvTo} onChange={(e) => setJvTo(e.target.value)} />
+          </div>
+          <button className="primary" onClick={() => void loadJournalVouchers()} disabled={jvBusy}>
+            {jvBusy ? "Loading…" : "Generate report"}
+          </button>
+        </div>
+        <p style={{ opacity: 0.7, fontSize: 12, marginBottom: 12 }}>
+          Every manual journal voucher (JV-) dated in the period, summed per account head.
+          Debit is what was sent to the head, credit what was received from it, and Total is
+          the movement through the head. Leave the dates empty for every voucher.
+        </p>
+        {jvLoaded && jvReport && (
+          <table>
+            <thead>
+              <tr>
+                <th>(ID) Account head</th>
+                <th>Level</th>
+                <th className="num">Vouchers</th>
+                <th className="num">Debit</th>
+                <th className="num">Credit</th>
+                <th className="num">Total</th>
+              </tr>
+            </thead>
+            <tbody>
+              {jvReport.rows.length === 0 && (
+                <tr>
+                  <td colSpan={6} style={{ opacity: 0.7 }}>
+                    No journal vouchers in this period.
+                  </td>
+                </tr>
+              )}
+              {jvReport.rows.map((row) => (
+                <tr key={row.accountId}>
+                  <td style={{ paddingLeft: 8 + (row.level - 1) * 16 }}>
+                    {`(${row.displayCode}) ${row.name}`}
+                  </td>
+                  <td>L{row.level}</td>
+                  <td className="num">{row.voucherCount}</td>
+                  <td className="num">{amount(row.debit)}</td>
+                  <td className="num">{amount(row.credit)}</td>
+                  <td className="num">{money(row.total)}</td>
+                </tr>
+              ))}
+              <tr className="total">
+                <td colSpan={3}>Total movement ({jvReport.voucherCount} vouchers)</td>
+                <td className="num">{money(jvReport.totalDebit)}</td>
+                <td className="num">{money(jvReport.totalCredit)}</td>
+                <td className="num">{money(jvReport.total)}</td>
+              </tr>
+            </tbody>
+          </table>
         )}
       </div>
       )}

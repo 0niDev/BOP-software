@@ -53,6 +53,7 @@ export type ReportPage =
   | "report-cash-book"
   | "report-customer-recovery"
   | "report-expenses"
+  | "report-journal-vouchers"
   | "report-profit-loss"
   | "report-balance-sheet"
   | "report-export";
