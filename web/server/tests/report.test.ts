@@ -49,27 +49,19 @@ describe("ReportService", () => {
     expect(result.totalDebit).toBe(result.totalCredit);
   });
 
-  it("splits finished goods into sold and in stock on the trial balance", async () => {
+  it("leaves finished goods off the printed trial balance", async () => {
     await seedActivity();
-    const { rows } = await reports.trialBalance();
-    const fg = rows.find((row) => row.accountCode === "1220");
-    // 5 + 2 units on the invoices, billed at 150 each — one total, no item list.
-    expect(fg?.soldValue).toBeCloseTo(1050, 2);
+    const { rows, totalDebit, totalCredit } = await reports.trialBalance();
+    // Finished goods is disclosed inside the inventory note, never as its own
+    // ledger line.
+    expect(rows.find((row) => row.accountCode === "1220")).toBeUndefined();
+    // Hiding the line must not untie the sheet.
+    expect(totalDebit).toBe(totalCredit);
 
-    // A sale that never relieved stock still counts as sold: the invoice says so.
-    await ctx.db.run("UPDATE stock_batches SET quantity_in_stock = 0");
-    const afterReset = await reports.trialBalance();
-    expect(afterReset.rows.find((row) => row.accountCode === "1220")?.soldValue).toBeCloseTo(1050, 2);
-    // Only finished goods get the sold memo line; material accounts get the
-    // consumed one instead (nothing issued in this fixture, so it is zero).
-    expect(rows.find((row) => row.accountCode === "1200")?.soldValue).toBeUndefined();
+    // Material accounts still carry their consumed memo line (nothing issued in
+    // this fixture, so it is zero).
     expect(rows.find((row) => row.accountCode === "1200")?.usedValue).toBe(0);
     expect(rows.find((row) => row.accountCode === "1210")?.usedValue).toBe(0);
-    expect(fg?.usedValue).toBeUndefined();
-
-    // The memo line follows the report date.
-    const early = await reports.trialBalance({ to: "2026-10-08" });
-    expect(early.rows.find((row) => row.accountCode === "1220")?.soldValue).toBeCloseTo(750, 2);
   });
 
   it("sums manual journal vouchers per account head for a month", async () => {
@@ -403,8 +395,8 @@ describe("ReportService", () => {
     expect(tb.rows.find((row) => row.accountCode === "1200")?.tagBreakdown).toEqual([
       { name: "bottle", value: 500 },
     ]);
-    // Finished goods carry no tag split any more: the report shows what sold.
-    expect(tb.rows.find((row) => row.accountCode === "1220")?.tagBreakdown).toBeUndefined();
+    // Finished goods is disclosed inside the inventory note, not on the TB.
+    expect(tb.rows.find((row) => row.accountCode === "1220")).toBeUndefined();
     const csv = await reports.trialBalanceCsv({ showZero: true });
     expect(csv).toContain("↳ bottle");
     // The memo block closes with the stock-vs-GL gap, using the account's own

@@ -245,6 +245,40 @@ describe("ReportService.materialsConsumption", () => {
     expect(tb.rows.find((row) => row.accountCode === "1210")?.purchasedValue).toBe(170);
   });
 
+  it("keeps stock corrections and inventory rebuilds out of the purchase figure", async () => {
+    await buy(rawItemId, 10, 50, "2026-11-08");
+
+    // A correction that debits inventory restates the account to the count; it
+    // is not material bought, so it must not inflate the purchase memo.
+    await accounting.postJournalEntry({
+      voucherType: "JOURNAL",
+      entryDate: "2026-11-10",
+      narration: "Opening stock brought into the inventory accounts",
+      referenceNo: "OPENING-STOCK-CORR-2",
+      lines: [
+        { accountId: await accountId(ctx.db, "1200"), debit: 900 },
+        { accountId: await accountId(ctx.db, "3100"), credit: 900 },
+      ],
+    });
+    // The inventory rebuild posts the same kind of debit.
+    await accounting.postJournalEntry({
+      voucherType: "JOURNAL",
+      entryDate: "2026-11-11",
+      narration: "Inventory rebuilt from documents",
+      referenceNo: "INVENTORY-REBUILD-1",
+      lines: [
+        { accountId: await accountId(ctx.db, "1210"), debit: 700 },
+        { accountId: await accountId(ctx.db, "5000"), credit: 700 },
+      ],
+    });
+
+    const tb = await reports.trialBalance({ from: "2026-11-01", to: "2026-11-30" });
+    expect(tb.materials.rawPurchase).toBe(500);
+    expect(tb.materials.packingPurchase).toBe(0);
+    expect(tb.rows.find((row) => row.accountCode === "1200")?.purchasedValue).toBe(500);
+    expect(tb.rows.find((row) => row.accountCode === "1210")?.purchasedValue).toBe(0);
+  });
+
   it("puts the periodic figure on the trial balance, per material type", async () => {
     await buy(rawItemId, 10, 50);
     await buy(packingItemId, 4, 25);

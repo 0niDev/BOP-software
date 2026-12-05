@@ -1509,8 +1509,9 @@ export default function TrialBalancePage({ section = "reports" }: { section?: Re
           <p style={{ opacity: 0.7, fontSize: 12, marginBottom: 0 }}>
             Cost of Revenue prints as one line, grouped by the P&amp;L note 21 accounts. Materials
             are valued the way the note values them — consumed by the production and packing
-            orders — and the difference from the book cost is carried on Finished Goods (1220)
-            so the sheet still balances.
+            orders — and the difference from the book cost is carried in the sheet's totals so
+            it still balances. Finished Goods (1220) is disclosed inside the inventory note and
+            is not printed as its own line.
           </p>
         )}
         {tb?.materials && (

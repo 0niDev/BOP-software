@@ -146,9 +146,13 @@ describe("rich demo acceptance audit", () => {
     }
     // Every account that carries posted movement must appear in the report
     // (active accounts with no movement are listed as well, so the report is a
-    // superset of the ledger's used accounts).
+    // superset of the ledger's used accounts) — except finished goods, which is
+    // disclosed inside the inventory note and never printed as its own line.
+    const hiddenOnPurpose = new Set(["1220"]);
     const reportCodes = new Set(rows.map((row) => row.accountCode));
-    expect([...rawByCode.keys()].filter((code) => !reportCodes.has(code))).toEqual([]);
+    expect(
+      [...rawByCode.keys()].filter((code) => !reportCodes.has(code) && !hiddenOnPurpose.has(code)),
+    ).toEqual([]);
 
     // Totals are the net balance of each account placed in the matching
     // column, so recompute them from the raw per-account nets.

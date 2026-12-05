@@ -491,10 +491,17 @@ export class ReportService {
       });
       await this.restateFinishedGoods(out, new Decimal(cost.book).minus(total));
     }
+    // Finished goods is disclosed inside the inventory note, not as its own
+    // ledger line, so the account is left off the printed trial balance. Its
+    // figures stay in the totals: dropping a posting account from the list must
+    // not untie the sheet.
+    const printed = out.filter(
+      (row) => row.accountCode !== SystemAccountCodes.INVENTORY_FINISHED_GOODS,
+    );
     const totalDebit = out.reduce((acc, r) => acc.plus(r.closingDebit), new Decimal(0));
     const totalCredit = out.reduce((acc, r) => acc.plus(r.closingCredit), new Decimal(0));
     return {
-      rows: out,
+      rows: printed,
       totalDebit: toStorage(totalDebit),
       totalCredit: toStorage(totalCredit),
       balanced: totalDebit.minus(totalCredit).abs().lessThan(new Decimal("0.01")),
@@ -618,7 +625,9 @@ export class ReportService {
    * inventory account (a purchase with no bill behind it). Voucher debits are
    * read from the ledger, so the figure keeps tying to the account ledger a user
    * exports; stock returned from a reopened production order is not a purchase
-   * and stays out.
+   * and stays out, and neither is a stock correction or inventory rebuild —
+   * those restate the account to the count, so counting them as stock coming in
+   * would inflate purchases by their own amount.
    */
   private async materialPurchases(
     from: string | null,
@@ -649,6 +658,8 @@ export class ReportService {
          JOIN accounts a ON a.id = jel.account_id
         WHERE je.company_id = ? AND je.is_posted = 1
           AND je.voucher_type = 'JOURNAL'
+          AND COALESCE(je.reference_no, '') NOT LIKE '%STOCK-CORR%'
+          AND COALESCE(je.reference_no, '') NOT LIKE '%REBUILD%'
           AND a.account_code IN (?, ?)
           AND (? IS NULL OR date(je.entry_date) >= date(?))
           AND (? IS NULL OR date(je.entry_date) <= date(?))

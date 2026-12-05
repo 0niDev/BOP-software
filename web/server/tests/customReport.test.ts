@@ -500,13 +500,13 @@ describe("CustomReportService", () => {
     expect(result.face?.find((line) => line.headingId === "cost-of-sales")?.value).toBe(550);
 
     // The trial balance prints note 21 as one grouped line with that same value,
-    // and carries the difference against the books on finished goods.
+    // and carries the difference against the books inside the sheet's totals.
+    // Finished goods absorbs it but is not printed as its own line.
     const tb = await reports.trialBalance({ from: "2026-11-01", to: "2026-11-30" });
     const grouped = tb.rows.find((row) => row.accountName === "Cost of Revenue (note 21)")!;
     expect(grouped.debit - grouped.credit).toBe(550);
     expect(tb.rows.some((row) => row.accountCode === "514")).toBe(false);
-    const finished = tb.rows.find((row) => row.accountCode === "1220")!;
-    expect(finished.credit).toBe(500);
+    expect(tb.rows.some((row) => row.accountCode === "1220")).toBe(false);
     expect(tb.balanced).toBe(true);
   });
 
