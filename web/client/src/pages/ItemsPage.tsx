@@ -92,6 +92,14 @@ export default function ItemsPage() {
   const [stockExpiry, setStockExpiry] = useState("");
   const [stockPartyId, setStockPartyId] = useState<number | null>(null);
 
+  // Per-item "set current stock" dialog.
+  const [stockEdit, setStockEdit] = useState<{
+    item: Item;
+    qty: number;
+    date: string;
+    reason: string;
+  } | null>(null);
+
   // "Stock value correction": per-item qty on hand + unit cost, one dated entry.
   const [stockFixes, setStockFixes] = useState<Record<number, { qty: number; cost: number }>>({});
   const [stockDate, setStockDate] = useState(firstOfMonth());
@@ -248,6 +256,35 @@ export default function ItemsPage() {
       await refresh();
     } catch (err) {
       setError(message(err, "Failed to add opening stock."));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function submitStockEdit(event: FormEvent): Promise<void> {
+    event.preventDefault();
+    if (!stockEdit) return;
+    if (!Number.isFinite(stockEdit.qty) || stockEdit.qty < 0) {
+      setError("Quantity on hand must be zero or more.");
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const result = await api.setItemStock(stockEdit.item.id, {
+        quantityOnHand: stockEdit.qty,
+        entryDate: stockEdit.date || null,
+        reason: stockEdit.reason.trim() || null,
+      });
+      setNotice(
+        `${stockEdit.item.item_code}: stock ${result.before} → ${result.after} ${stockEdit.item.unit}` +
+          (result.journalEntryId ? `, value ${money(result.value)} posted to the ledger.` : "."),
+      );
+      setStockEdit(null);
+      await refresh();
+    } catch (err) {
+      setError(message(err, "Failed to change the stock."));
     } finally {
       setBusy(false);
     }
@@ -643,6 +680,18 @@ export default function ItemsPage() {
                   <span className="badge">{item.is_active ? "Active" : "Inactive"}</span>
                 </td>
                 <td>
+                  <button
+                    onClick={() =>
+                      setStockEdit({
+                        item,
+                        qty: item.current_stock,
+                        date: new Date().toISOString().slice(0, 10),
+                        reason: "",
+                      })
+                    }
+                  >
+                    Stock
+                  </button>{" "}
                   <button onClick={() => startEdit(item)}>Edit</button>{" "}
                   {item.is_active === 1 && (
                     <button onClick={() => void deactivate(item)}>Deactivate</button>
@@ -1105,6 +1154,89 @@ export default function ItemsPage() {
           )}
         </div>
       </form>
+
+      {stockEdit && (
+        <div
+          className="modal-overlay"
+          role="presentation"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) setStockEdit(null);
+          }}
+          onKeyDown={(event) => {
+            if (event.key === "Escape") setStockEdit(null);
+          }}
+        >
+          <form
+            className="modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Edit current stock"
+            onSubmit={submitStockEdit}
+          >
+            <div className="row" style={{ alignItems: "center", marginBottom: 8 }}>
+              <h2 style={{ flex: 1, margin: 0 }}>
+                {stockEdit.item.item_code} — {stockEdit.item.item_name}
+              </h2>
+              <button type="button" onClick={() => setStockEdit(null)}>
+                Close
+              </button>
+            </div>
+            <p className="sub" style={{ marginTop: 0 }}>
+              Current stock: {stockEdit.item.current_stock} {stockEdit.item.unit}. Enter what is
+              really on hand. Added stock is valued at the purchase price; removed stock comes off
+              the oldest batches first. The value change posts against Retained Earnings.
+            </p>
+            <div className="row" style={{ flexWrap: "wrap", alignItems: "flex-end" }}>
+              <div>
+                <label>Qty on hand ({stockEdit.item.unit})</label>
+                <NumberInput
+                  min="0"
+                  step="0.01"
+                  value={stockEdit.qty}
+                  onChange={(e) =>
+                    setStockEdit((current) =>
+                      current ? { ...current, qty: Number(e.target.value) } : current,
+                    )
+                  }
+                  autoFocus
+                />
+              </div>
+              <div>
+                <label>Date</label>
+                <input
+                  type="date"
+                  value={stockEdit.date}
+                  onChange={(e) =>
+                    setStockEdit((current) =>
+                      current ? { ...current, date: e.target.value } : current,
+                    )
+                  }
+                />
+              </div>
+              <div>
+                <label>Reason (optional)</label>
+                <input
+                  value={stockEdit.reason}
+                  onChange={(e) =>
+                    setStockEdit((current) =>
+                      current ? { ...current, reason: e.target.value } : current,
+                    )
+                  }
+                  placeholder="Stock take, damage…"
+                />
+              </div>
+            </div>
+            <div className="row" style={{ marginTop: 12, alignItems: "center" }}>
+              <strong>
+                Change: {money(stockEdit.qty - stockEdit.item.current_stock)} {stockEdit.item.unit}
+              </strong>
+              <button className="primary" type="submit" disabled={busy}>
+                {busy ? "Saving…" : "Save stock"}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
 
       {tagsOpen && (
         <ItemTagsDialog onClose={() => setTagsOpen(false)} onSaved={() => void refresh()} />

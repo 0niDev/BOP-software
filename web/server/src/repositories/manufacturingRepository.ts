@@ -45,6 +45,8 @@ export interface ProductionOrderRow {
   created_at: string;
   updated_at: string | null;
   completed_at: string | null;
+  /** This run's recipe, or null to use the BOM. */
+  components_json: string | null;
 }
 
 export interface PackingOrderRow {
@@ -66,6 +68,8 @@ export interface PackingOrderRow {
   created_at: string;
   updated_at: string | null;
   completed_at: string | null;
+  /** This run's recipe, or null to use the BOM. */
+  components_json: string | null;
 }
 
 export class ManufacturingRepository {

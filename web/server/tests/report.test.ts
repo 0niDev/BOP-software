@@ -720,7 +720,7 @@ describe("ReportService", () => {
 
   it("lists cost of goods sold by account and lists supplier payments", async () => {
     await seedActivity();
-    await payments.paySupplier({
+    const paid = await payments.paySupplier({
       supplierId: ctx.ids.supplierId,
       amount: 400,
       paymentDate: "2026-10-07",
@@ -739,10 +739,12 @@ describe("ReportService", () => {
       report.rows.some((row) => row.kind === "ACCOUNT" && row.accountId === cogs.accountId),
     ).toBe(true);
 
-    // The payment is its own party line, and is kept out of the expense total.
-    const payment = report.partyPayments.find((row) => row.name === "Demo Supplier")!;
+    // The payment is an invoice payment, kept out of the expense total.
+    const invoiceSection = report.cashFlow.sections.find((row) => row.key === "INVOICE")!;
+    expect(invoiceSection.total).toBe(400);
+    const payment = invoiceSection.vouchers.find((row) => row.voucherNumber === paid.voucherNumber)!;
     expect(payment.amount).toBe(400);
-    expect(report.partyPaymentsTotal).toBe(400);
+    expect(payment.party).toBe("Demo Supplier");
     expect(report.total).toBeCloseTo(
       report.rows
         .filter((row) => row.kind !== "COGS" && !row.isHeading)
@@ -751,8 +753,8 @@ describe("ReportService", () => {
     );
     expect(report.monthTotals[9]).toBeCloseTo(report.total, 2);
 
-    // The reconciliation's money out is the same cash movement the payment made.
-    expect(report.reconciliation.outTotal).toBe(400);
+    // The cash flow's money out is the same cash movement the payment made.
+    expect(report.cashFlow.outTotal).toBe(400);
   });
 
   it("nets a reversed manual voucher out of the parties paid", async () => {
@@ -769,14 +771,16 @@ describe("ReportService", () => {
     });
 
     const before = await reports.expenseReport("2026-10-01", "2026-10-31");
-    expect(before.partyPaymentsTotal).toBe(500);
+    const beforeJv = before.cashFlow.sections.find((row) => row.key === "JV")!;
+    expect(beforeJv.total).toBe(500);
 
     await accounting.reverseManualJournal(created.id, { reversalDate: "2026-10-25" });
 
-    // The money went out and came straight back, so the party was not paid.
+    // The money went out and came straight back, so the voucher paid nothing.
     const after = await reports.expenseReport("2026-10-01", "2026-10-31");
-    expect(after.partyPayments).toEqual([]);
-    expect(after.partyPaymentsTotal).toBe(0);
+    const afterJv = after.cashFlow.sections.find((row) => row.key === "JV")!;
+    expect(afterJv.vouchers).toEqual([]);
+    expect(afterJv.total).toBe(0);
   });
 
   it("prints expense headings with a subtree subtotal", async () => {

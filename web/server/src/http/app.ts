@@ -663,6 +663,27 @@ export function createApp(
     res.status(201).json(await items.addOpeningStock({ itemId: Number(req.params.id), ...body }));
   });
 
+  /** Set one item's current stock (adds stock or removes it FIFO, with a
+   *  dated stock-adjustment entry against Retained Earnings). */
+  app.post("/api/items/:id/stock", requireAuth, async (req, res) => {
+    const body = parseBody(
+      z.object({
+        quantityOnHand: z.number().nonnegative(),
+        entryDate: isoDateSchema.nullish(),
+        reason: z.string().nullish(),
+      }),
+      req.body,
+    );
+    const user = (req as Request & { user?: Session }).user;
+    res.json(
+      await items.setCurrentStock({
+        itemId: Number(req.params.id),
+        ...body,
+        createdBy: user?.userId ?? null,
+      }),
+    );
+  });
+
   /** Bulk "fix negative stock": real qty on hand + unit cost per item, one entry. */
   app.post("/api/items/stock-values", requireAuth, async (req, res) => {
     const body = parseBody(
@@ -1083,11 +1104,12 @@ export function createApp(
         warehouseId: z.coerce.number().int().positive().optional(),
         // Manual run: saves a per-unit BOM from the run's component totals.
         bomName: z.string().nullish(),
+        // With a BOM: the run's own recipe (0 = skip this run), kept on the order.
         components: z
           .array(
             z.object({
               componentItemId: z.coerce.number().int().positive(),
-              quantityRequired: z.coerce.number().positive(),
+              quantityRequired: z.coerce.number().min(0),
               wastagePercent: z.coerce.number().min(0).max(100).optional(),
             }),
           )
@@ -1116,11 +1138,12 @@ export function createApp(
         notes: z.string().nullish(),
         // Manual run on an edit: saves a brand-new per-unit BOM.
         bomName: z.string().nullish(),
+        // With a BOM: the run's own recipe (0 = skip this run), kept on the order.
         components: z
           .array(
             z.object({
               componentItemId: z.coerce.number().int().positive(),
-              quantityRequired: z.coerce.number().positive(),
+              quantityRequired: z.coerce.number().min(0),
               wastagePercent: z.coerce.number().min(0).max(100).optional(),
             }),
           )
@@ -1143,7 +1166,6 @@ export function createApp(
         actualQuantity: z.coerce.number().positive(),
         wastageQuantity: z.coerce.number().min(0).optional(),
         outputBatchNumber: z.string().nullish(),
-        ignoreStock: z.boolean().optional(),
       }),
       req.body,
     );
@@ -1206,6 +1228,16 @@ export function createApp(
             }),
           )
           .nullish(),
+        // With a BOM: the run's own recipe (0 = skip this run), kept on the order.
+        components: z
+          .array(
+            z.object({
+              componentItemId: z.coerce.number().int().positive(),
+              quantityRequired: z.coerce.number().min(0),
+              wastagePercent: z.coerce.number().min(0).max(100).optional(),
+            }),
+          )
+          .nullish(),
       }),
       req.body,
     );
@@ -1233,6 +1265,16 @@ export function createApp(
             z.object({
               componentItemId: z.coerce.number().int().positive(),
               quantityRequired: z.coerce.number().positive(),
+              wastagePercent: z.coerce.number().min(0).max(100).optional(),
+            }),
+          )
+          .nullish(),
+        // With a BOM: the run's own recipe (0 = skip this run), kept on the order.
+        components: z
+          .array(
+            z.object({
+              componentItemId: z.coerce.number().int().positive(),
+              quantityRequired: z.coerce.number().min(0),
               wastagePercent: z.coerce.number().min(0).max(100).optional(),
             }),
           )
@@ -1275,7 +1317,6 @@ export function createApp(
         units: z.coerce.number().positive().nullish(),
         unpackedQuantity: z.coerce.number().positive().nullish(),
         outputBatchNumber: z.string().nullish(),
-        ignoreStock: z.boolean().optional(),
         materials: z
           .array(
             z.object({

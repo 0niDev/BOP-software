@@ -419,6 +419,13 @@ export interface PackingOrder {
   output_batch_number: string | null;
 }
 
+/** One line of an order's own recipe (per output unit, like the BOM). */
+export interface OrderComponent {
+  componentItemId: number;
+  quantityRequired: number;
+  wastagePercent: number;
+}
+
 /** One consumed batch line on a production or packing order. */
 export interface ConsumptionLine {
   component_item_id: number;
@@ -694,26 +701,37 @@ export interface ExpenseReportRow {
   isHeading: boolean;
 }
 
-export interface ExpensePartyPayment {
-  partyId: number | null;
-  name: string;
-  partyType: PartyType | null;
+/** Which of the three payout sections a voucher belongs to. */
+export type CashFlowSectionKey = "JV" | "EV" | "INVOICE";
+
+/** One voucher that paid money out of cash or bank. */
+export interface CashFlowVoucher {
+  /** Voucher the user recognises: JV-, EV-, PV-, or the purchase invoice number. */
+  voucherNumber: string;
+  date: string;
+  /** Party paid, when the voucher or its source document names one. */
+  party: string | null;
+  /** Narration, or the expense's own description when it has one. */
+  description: string;
+  /** Money that left cash and bank on this voucher. */
   amount: number;
-  vouchers: string[];
 }
 
-export interface ExpenseReconciliationLine {
-  source: string;
+/** One of the three payouts the report reconciles: JVs, EVs and invoice payments. */
+export interface CashFlowSection {
+  key: CashFlowSectionKey;
   label: string;
-  amount: number;
+  vouchers: CashFlowVoucher[];
+  total: number;
 }
 
-export interface ExpenseReconciliation {
+/** Money out of cash and bank, split the way the report prints it. */
+export interface CashFlowSummary {
+  sections: CashFlowSection[];
+  /** Money out across the three sections. */
   outTotal: number;
+  /** Money in over the same cash and bank accounts. */
   inTotal: number;
-  cashOut: number;
-  bankOut: number;
-  lines: ExpenseReconciliationLine[];
 }
 
 export interface ExpenseReportResult {
@@ -729,12 +747,8 @@ export interface ExpenseReportResult {
   /** Each month's total across the leaf lines, January first. */
   monthTotals: number[];
   count: number;
-  /** Every party paid in the period, suppliers and customers alike. */
-  partyPayments: ExpensePartyPayment[];
-  /** Sum of `partyPayments`, kept out of `total`. */
-  partyPaymentsTotal: number;
-  /** Cash and bank movement, split by source. */
-  reconciliation: ExpenseReconciliation;
+  /** Money out of cash and bank, split into JVs, EVs and invoice payments. */
+  cashFlow: CashFlowSummary;
 }
 
 /** One account head's manual journal-voucher movement in a period. */

@@ -5,8 +5,17 @@ import NumberInput from "../components/NumberInput";
 import SearchableSelect from "../components/SearchableSelect";
 import { moveRowFocus } from "../lib/gridKeys";
 import { saveBlob } from "../lib/download";
+import { mergeBomComponents, rescaleRunTotals, toPerUnit, toRunTotal } from "../lib/manufacturing";
 import { usePageVisible } from "../lib/pageVisibility";
-import type { Bom, BomComponent, ConsumptionLine, Item, PackingOrder, ProductionOrder } from "../types";
+import type {
+  Bom,
+  BomComponent,
+  ConsumptionLine,
+  Item,
+  OrderComponent,
+  PackingOrder,
+  ProductionOrder,
+} from "../types";
 import {
   amountToStockUnit,
   defaultPackUnit,
@@ -35,12 +44,16 @@ type BomKind = "FORMULATION" | "PACKING";
 interface ComponentDraft {
   key: number;
   itemId: number;
+  /** In the BOM editor this is per output unit; in a run table it is the total
+   *  for the run (the figure the user types). */
   quantityRequired: number;
   /** Carried over from a saved BOM so editing an order does not drop it. */
   wastagePercent?: number;
   /** Scale the quantity was typed in (g/ml, kg/lit, unit), for the rows that
    * convert it — the production run's raw materials. */
   quantityUnit?: PackUnit;
+  /** Run table only: write this line's figure back into the BOM. Default on. */
+  updateBom?: boolean;
 }
 
 let componentKey = 1;
@@ -48,14 +61,34 @@ function newComponent(): ComponentDraft {
   return { key: componentKey++, itemId: 0, quantityRequired: 1 };
 }
 
-/** Saved BOM rows as editable drafts (per output unit, as the BOM stores them). */
-function draftsFromComponents(components: BomComponent[]): ComponentDraft[] {
+/** BOM rows as run-table drafts: the total this run will use. */
+function bomRunDrafts(
+  components: readonly BomComponent[],
+  planned: number,
+  outputQuantity: number,
+): ComponentDraft[] {
   return components.length > 0
     ? components.map((component) => ({
         key: componentKey++,
         itemId: component.component_item_id,
-        quantityRequired: component.quantity_required,
+        quantityRequired: toRunTotal(component.quantity_required, planned, outputQuantity),
         wastagePercent: component.wastage_percent,
+      }))
+    : [newComponent()];
+}
+
+/** An order's own recipe as run-table drafts: the total this run will use. */
+function orderRunDrafts(
+  components: readonly OrderComponent[],
+  planned: number,
+  outputQuantity: number,
+): ComponentDraft[] {
+  return components.length > 0
+    ? components.map((component) => ({
+        key: componentKey++,
+        itemId: component.componentItemId,
+        quantityRequired: toRunTotal(component.quantityRequired, planned, outputQuantity),
+        wastagePercent: component.wastagePercent,
       }))
     : [newComponent()];
 }
@@ -134,7 +167,7 @@ export default function ManufacturingPage() {
     kind: "production" | "packing";
     order: ProductionOrder | PackingOrder;
     consumptions: ConsumptionLine[];
-    bomComponents: BomComponent[];
+    components: OrderComponent[];
   } | null>(null);
   const [viewBusy, setViewBusy] = useState(false);
 
@@ -398,6 +431,44 @@ export default function ManufacturingPage() {
     );
   }
 
+  /** The selected BOM's output quantity (1 for a manual run). */
+  function bomOutputQuantity(id: number): number {
+    return boms.find((bom) => bom.id === id)?.output_quantity || 1;
+  }
+
+  /**
+   * The on-screen run rows as the per-unit components the server stores. The
+   * typed figure is a run total, and may be in g/ml or kg/lit.
+   */
+  function productionComponents(
+    keepZeros: boolean,
+  ): Array<{ componentItemId: number; quantityRequired: number; wastagePercent?: number }> | null {
+    const outputQuantity = productionBomId > 0 ? bomOutputQuantity(productionBomId) : 1;
+    const components: Array<{
+      componentItemId: number;
+      quantityRequired: number;
+      wastagePercent?: number;
+    }> = [];
+    for (const line of productionLines.filter((item) => item.itemId > 0)) {
+      const stock = productionStock(line);
+      if (stock.error) {
+        setError(`${itemName(line.itemId)}: ${stock.error}`);
+        return null;
+      }
+      if (!keepZeros && !(stock.bulk > 0)) continue;
+      components.push({
+        componentItemId: line.itemId,
+        quantityRequired: toPerUnit(stock.bulk, productionQuantity, outputQuantity),
+        wastagePercent: line.wastagePercent ?? 0,
+      });
+    }
+    if (!components.some((component) => component.quantityRequired > 0)) {
+      setError("Add the raw materials this run consumes.");
+      return null;
+    }
+    return components;
+  }
+
   async function saveProductionOrder(event: FormEvent) {
     event.preventDefault();
     setError(null);
@@ -408,58 +479,20 @@ export default function ManufacturingPage() {
     };
     try {
       if (productionBomId > 0) {
+        const components = productionComponents(true);
+        if (!components) return;
         if (editingOrderId !== null) {
-          // The rows under a selected BOM are editable while editing. Sending
-          // them saves this order's own copy of the recipe.
-          const chosen = productionLines.filter((line) => line.itemId > 0);
-          const components: Array<{
-            componentItemId: number;
-            quantityRequired: number;
-            wastagePercent?: number;
-          }> = [];
-          for (const line of chosen) {
-            const stock = productionStock(line);
-            if (stock.error) {
-              setError(`${itemName(line.itemId)}: ${stock.error}`);
-              return;
-            }
-            if (!(stock.bulk > 0)) {
-              setError(`${itemName(line.itemId)}: quantity must be greater than 0.`);
-              return;
-            }
-            components.push({
-              componentItemId: line.itemId,
-              quantityRequired: stock.bulk,
-              wastagePercent: line.wastagePercent ?? 0,
-            });
-          }
-          const before = bomComponents[productionBomId] ?? [];
-          const componentsChanged =
-            components.length !== before.length ||
-            components.some((component) => {
-              const row = before.find(
-                (saved) => saved.component_item_id === component.componentItemId,
-              );
-              return (
-                !row ||
-                Math.abs(row.quantity_required - component.quantityRequired) > 1e-9 ||
-                Math.abs((row.wastage_percent ?? 0) - (component.wastagePercent ?? 0)) > 1e-9
-              );
-            });
           await api.updateProductionOrder(editingOrderId, {
             bomId: productionBomId,
             ...shared,
-            ...(componentsChanged ? { components } : {}),
+            components,
           });
-          setNotice(
-            componentsChanged
-              ? "Updated production order and its components"
-              : "Updated production order",
-          );
+          setNotice("Updated production order");
         } else {
           const order = await api.createProductionOrder({
             bomId: productionBomId,
             ...shared,
+            components,
           });
           setNotice(`Created production order ${order.orderNumber}`);
         }
@@ -468,48 +501,23 @@ export default function ManufacturingPage() {
           setError("Name the BOM this run saves.");
           return;
         }
-        const chosen = productionLines.filter((line) => line.itemId > 0);
-        if (chosen.length === 0) {
-          setError("Add the raw materials this run consumes.");
-          return;
-        }
-        // The typed amount may be in g/ml or kg/lit; the order always records
-        // stock quantities in the item's own unit.
-        const components: Array<{
-          componentItemId: number;
-          quantityRequired: number;
-          wastagePercent?: number;
-        }> = [];
-        for (const line of chosen) {
-          const stock = productionStock(line);
-          if (stock.error) {
-            setError(`${itemName(line.itemId)}: ${stock.error}`);
-            return;
-          }
-          if (!(stock.bulk > 0)) {
-            setError(`${itemName(line.itemId)}: per item must be greater than 0.`);
-            return;
-          }
-          components.push({
-            componentItemId: line.itemId,
-            quantityRequired: stock.bulk,
-            wastagePercent: line.wastagePercent ?? 0,
-          });
-        }
+        // A manual run saves its recipe as the BOM, so zero rows are dropped.
+        const components = productionComponents(false);
+        if (!components) return;
         if (editingOrderId !== null) {
           await api.updateProductionOrder(editingOrderId, {
             ...shared,
             bomName: productionBomName,
             components,
           });
-          setNotice("Updated production order and saved its per-unit BOM");
+          setNotice("Updated production order and saved its BOM");
         } else {
           const order = await api.createProductionOrder({
             bomName: productionBomName,
             ...shared,
             components,
           });
-          setNotice(`Created production order ${order.orderNumber} and saved its per-unit BOM`);
+          setNotice(`Created production order ${order.orderNumber} and saved its BOM`);
         }
       }
       resetProductionForm();
@@ -519,14 +527,23 @@ export default function ManufacturingPage() {
     }
   }
 
+  function changeProductionQuantity(next: number) {
+    const previous = productionQuantity;
+    setProductionQuantity(next);
+    if (previous > 0 && next > 0) {
+      setProductionLines((lines) => rescaleRunTotals(lines, previous, next));
+    }
+  }
+
   async function selectProductionBom(next: string) {
     const id = Number(next);
     setProductionBomId(id);
     if (id) {
       try {
         const components = await loadComponents(id);
-        // While an order is being edited, its rows are the editable recipe.
-        if (editingOrderId !== null) setProductionLines(draftsFromComponents(components));
+        setProductionLines(
+          bomRunDrafts(components, productionQuantity, bomOutputQuantity(id)),
+        );
       } catch (err) {
         setError(err instanceof ApiError ? err.message : "Failed to load BOM components.");
       }
@@ -540,9 +557,63 @@ export default function ManufacturingPage() {
     setProductionBomId(order.bom_id);
     setProductionQuantity(order.planned_quantity);
     setProductionDate(order.manufacturing_date);
-    void loadComponents(order.bom_id)
-      .then((components) => setProductionLines(draftsFromComponents(components)))
+    void Promise.all([api.productionOrder(order.id), loadComponents(order.bom_id)])
+      .then(([detail]) =>
+        setProductionLines(
+          orderRunDrafts(
+            detail.components,
+            order.planned_quantity,
+            bomOutputQuantity(order.bom_id),
+          ),
+        ),
+      )
       .catch(() => undefined);
+  }
+
+  /**
+   * Push the ticked run rows into the BOM being used. Unticked lines keep the
+   * BOM's figure, so the run can differ without rewriting the recipe.
+   */
+  async function updateBomFromRun(kind: "production" | "packing") {
+    setError(null);
+    setNotice(null);
+    const bomId = kind === "production" ? productionBomId : packingBomId;
+    const bom = boms.find((row) => row.id === bomId);
+    if (!bom) return;
+    const planned = kind === "production" ? productionQuantity : packingQuantity;
+    const outputQuantity = bom.output_quantity || 1;
+    const drafts = kind === "production" ? productionLines : packingLines;
+    const lines = drafts
+      .filter((line) => line.itemId > 0 && (line.updateBom ?? true))
+      .map((line) => ({
+        itemId: line.itemId,
+        quantityPerUnit: toPerUnit(
+          kind === "production" ? productionStock(line).bulk : line.quantityRequired,
+          planned,
+          outputQuantity,
+        ),
+        wastagePercent: line.wastagePercent ?? 0,
+        updateBom: true,
+      }));
+    if (lines.length === 0) {
+      setNotice("Tick at least one changed line to update the BOM.");
+      return;
+    }
+    try {
+      const defaults = await loadComponents(bomId);
+      await api.updateBom(bomId, {
+        bomName: bom.bom_name,
+        outputQuantity: bom.output_quantity,
+        finishedItemId: bom.finished_item_id,
+        components: mergeBomComponents(defaults, lines),
+      });
+      forgetComponents(bomId);
+      await loadComponents(bomId).catch(() => undefined);
+      setNotice(`Updated BOM ${bom.bom_name} from this run`);
+      await refresh();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Failed to update the BOM.");
+    }
   }
 
   async function removeOrder(order: ProductionOrder) {
@@ -641,12 +712,11 @@ export default function ManufacturingPage() {
     try {
       const detail =
         kind === "production" ? await api.productionOrder(id) : await api.packingOrder(id);
-      const bomComponents = await loadComponents(detail.order.bom_id);
       setOrderView({
         kind,
         order: detail.order,
         consumptions: detail.consumptions,
-        bomComponents,
+        components: detail.components,
       });
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Failed to load order details.");
@@ -673,6 +743,39 @@ export default function ManufacturingPage() {
     setPackingLines((prev) => prev.map((l) => (l.key === key ? { ...l, ...patch } : l)));
   }
 
+  /** The on-screen packing rows as the per-unit components the server stores. */
+  function packingComponents(
+    keepZeros: boolean,
+  ): Array<{ componentItemId: number; quantityRequired: number; wastagePercent?: number }> | null {
+    const outputQuantity = packingBomId > 0 ? bomOutputQuantity(packingBomId) : 1;
+    const components: Array<{
+      componentItemId: number;
+      quantityRequired: number;
+      wastagePercent?: number;
+    }> = [];
+    for (const line of packingLines.filter((item) => item.itemId > 0)) {
+      if (!keepZeros && !(line.quantityRequired > 0)) continue;
+      components.push({
+        componentItemId: line.itemId,
+        quantityRequired: toPerUnit(line.quantityRequired, packingQuantity, outputQuantity),
+        wastagePercent: line.wastagePercent ?? 0,
+      });
+    }
+    if (!components.some((component) => component.quantityRequired > 0)) {
+      setError("Add the packing materials this run consumes.");
+      return null;
+    }
+    return components;
+  }
+
+  function changePackingQuantity(next: number) {
+    const previous = packingQuantity;
+    setPackingQuantity(next);
+    if (previous > 0 && next > 0) {
+      setPackingLines((lines) => rescaleRunTotals(lines, previous, next));
+    }
+  }
+
   function selectUnpackedItem(next: string) {
     const id = Number(next);
     setPackingUnpackedItemId(id);
@@ -696,41 +799,20 @@ export default function ManufacturingPage() {
     };
     try {
       if (packingBomId > 0) {
+        const components = packingComponents(true);
+        if (!components) return;
         if (editingPackingOrderId !== null) {
-          // Rows under a selected BOM are editable while editing; sending them
-          // saves this order's own copy of the recipe.
-          const components = validLines(packingLines).map((line) => ({
-            componentItemId: line.itemId,
-            quantityRequired: line.quantityRequired,
-            wastagePercent: line.wastagePercent ?? 0,
-          }));
-          const before = bomComponents[packingBomId] ?? [];
-          const componentsChanged =
-            components.length !== before.length ||
-            components.some((component) => {
-              const row = before.find(
-                (saved) => saved.component_item_id === component.componentItemId,
-              );
-              return (
-                !row ||
-                Math.abs(row.quantity_required - component.quantityRequired) > 1e-9 ||
-                Math.abs((row.wastage_percent ?? 0) - (component.wastagePercent ?? 0)) > 1e-9
-              );
-            });
           await api.updatePackingOrder(editingPackingOrderId, {
             bomId: packingBomId,
             ...shared,
-            ...(componentsChanged ? { materials: components } : {}),
+            components,
           });
-          setNotice(
-            componentsChanged
-              ? "Updated packing order and its components"
-              : "Updated packing order",
-          );
+          setNotice("Updated packing order");
         } else {
           const order = await api.createPackingOrder({
             bomId: packingBomId,
             ...shared,
+            components,
           });
           setNotice(`Created packing order ${order.orderNumber}`);
         }
@@ -787,7 +869,7 @@ export default function ManufacturingPage() {
     if (id) {
       try {
         const components = await loadComponents(id);
-        if (editingPackingOrderId !== null) setPackingLines(draftsFromComponents(components));
+        setPackingLines(bomRunDrafts(components, packingQuantity, bomOutputQuantity(id)));
       } catch (err) {
         setError(err instanceof ApiError ? err.message : "Failed to load BOM components.");
       }
@@ -801,8 +883,17 @@ export default function ManufacturingPage() {
     setPackingBomId(order.bom_id);
     setPackingQuantity(order.planned_quantity);
     setPackingDate(order.manufacturing_date);
-    void loadComponents(order.bom_id)
-      .then((components) => setPackingLines(draftsFromComponents(components)))
+    void api
+      .packingOrder(order.id)
+      .then((detail) =>
+        setPackingLines(
+          orderRunDrafts(
+            detail.components,
+            order.planned_quantity,
+            bomOutputQuantity(order.bom_id),
+          ),
+        ),
+      )
       .catch(() => undefined);
   }
 
@@ -918,19 +1009,23 @@ export default function ManufacturingPage() {
     }
   }
 
-  /** The BOM's per-output recipe scaled to `units`. */
-  function scaledLines(components: BomComponent[], units: number, output: number): ComponentDraft[] {
+  /** The order's own per-output recipe scaled to `units`. */
+  function scaledLines(
+    components: OrderComponent[],
+    units: number,
+    output: number,
+  ): ComponentDraft[] {
     const ratio = units / (output || 1);
     return components
       .filter((component) => {
-        const type = items.find((i) => i.id === component.component_item_id)?.item_type;
+        const type = items.find((i) => i.id === component.componentItemId)?.item_type;
         return type === "PACKING_MATERIAL";
       })
       .map((component) => ({
         key: componentKey++,
-        itemId: component.component_item_id,
+        itemId: component.componentItemId,
         quantityRequired:
-          component.quantity_required * ratio * (1 + (component.wastage_percent || 0) / 100),
+          component.quantityRequired * ratio * (1 + (component.wastagePercent || 0) / 100),
       }));
   }
 
@@ -938,25 +1033,26 @@ export default function ManufacturingPage() {
     setError(null);
     setNotice(null);
     try {
-      const detail = await api.bom(order.bom_id);
-      setBomComponents((prev) => ({ ...prev, [order.bom_id]: detail.components }));
-      const unpacked = detail.components.find(
-        (component) => items.find((i) => i.id === component.component_item_id)?.item_type === "FINISHED_GOOD",
+      // Pack from this order's own recipe, not the BOM others may have changed.
+      const detail = await api.packingOrder(order.id);
+      const components = detail.components;
+      const unpacked = components.find(
+        (component) => items.find((i) => i.id === component.componentItemId)?.item_type === "FINISHED_GOOD",
       );
       if (!unpacked) {
-        setError("This packing BOM has no unpacked material.");
+        setError("This packing order has no unpacked material.");
         return;
       }
-      const ratio = order.planned_quantity / (detail.bom.output_quantity || 1);
-      const perUnit = unpacked.quantity_required * ratio * (1 + (unpacked.wastage_percent || 0) / 100);
+      const ratio = order.planned_quantity / (bomOutputQuantity(order.bom_id) || 1);
+      const perUnit = unpacked.quantityRequired * ratio * (1 + (unpacked.wastagePercent || 0) / 100);
       setPackOrderId(order.id);
       setPackUnits(order.planned_quantity);
-      setPackUnpackedItemId(unpacked.component_item_id);
+      setPackUnpackedItemId(unpacked.componentItemId);
       setPackUnpackedQty(perUnit);
-      const lines = scaledLines(detail.components, order.planned_quantity, detail.bom.output_quantity);
+      const lines = scaledLines(components, order.planned_quantity, bomOutputQuantity(order.bom_id));
       setPackLines(lines.length > 0 ? lines : [newComponent()]);
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : "Failed to load the packing BOM.");
+      setError(err instanceof ApiError ? err.message : "Failed to load the packing order.");
     }
   }
 
@@ -994,169 +1090,313 @@ export default function ManufacturingPage() {
 
   // Editable raw-material rows: the manual run's entry and, while editing an
   // order, the order-specific copy of the selected BOM.
-  const productionLinesEditor = (
-    <>
-      <table style={{ marginTop: 16 }} onKeyDown={moveRowFocus}>
-        <thead>
-          <tr>
-            <th>Raw material</th>
-            <th className="num">Per item</th>
-            <th className="num">Stock quantity</th>
-            <th />
-          </tr>
-        </thead>
-        <tbody>
-          {productionLines.map((line) => {
-            const stock = productionStock(line);
-            const unit = itemUnit(line.itemId);
-            return (
-              <tr key={line.key}>
-                <td>
-                  <SearchableSelect
-                    value={String(line.itemId)}
-                    autoFocus={addedProduction.current && line.key === productionLines.at(-1)?.key}
-                    ariaLabel="Raw material"
-                    onChange={(next) => selectProductionItem(line.key, next)}
-                    placeholder="Select..."
-                    emptyText="No matching item"
-                    options={optionsFor(rawMaterials)}
-                  />
-                </td>
-                <td className="num">
-                  <div className="row" style={{ justifyContent: "flex-end" }}>
-                    <NumberInput
-                      min="0"
-                      step="0.001"
-                      aria-label="Per item"
-                      value={line.quantityRequired}
-                      onChange={(e) =>
-                        updateProductionLine(line.key, {
-                          quantityRequired: Number(e.target.value),
-                        })
-                      }
-                      style={{ width: 110 }}
-                    />
-                    {/* A native select keeps ↑/↓ for its options instead of
-                        the table's row navigation. */}
-                    {hasKnownUnit(unit) ? (
-                      <select
-                        value={line.quantityUnit ?? defaultPackUnit(unit)}
-                        onChange={(e) =>
-                          updateProductionLine(line.key, {
-                            quantityUnit: e.target.value as PackUnit,
-                          })
-                        }
-                        aria-label="Consumed unit"
-                        onKeyDown={(event) => event.stopPropagation()}
-                      >
-                        {PACK_UNITS.map((packUnit) => (
-                          <option key={packUnit} value={packUnit}>
-                            {PACK_UNIT_LABELS[packUnit]}
-                          </option>
-                        ))}
-                      </select>
-                    ) : (
-                      <span className="badge">{unit}</span>
-                    )}
-                  </div>
-                </td>
-                <td className="num">
-                  {line.itemId > 0 &&
-                    (stock.error ? (
-                      <span style={{ color: "var(--danger)", fontSize: 12 }}>{stock.error}</span>
-                    ) : (
-                      <span className="badge">
-                        {quantity(stock.bulk)} {unit}
-                      </span>
-                    ))}
-                </td>
-                <td>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setProductionLines((prev) => prev.filter((l) => l.key !== line.key))
-                    }
-                    disabled={productionLines.length === 1}
-                  >
-                    ✕
-                  </button>
-                </td>
-              </tr>
-            );
-          })}
-        </tbody>
-      </table>
-      <button
-        type="button"
-        style={{ marginTop: 12 }}
-        onClick={() => {
-          addedProduction.current = true;
-          setProductionLines((prev) => [...prev, newComponent()]);
-        }}
-      >
-        Add raw material
-      </button>
-    </>
-  );
+  /** Whether a run line's figure differs from the BOM it came from. */
+  function bomLineChanged(line: ComponentDraft, outputQuantity: number): boolean {
+    if (line.itemId <= 0 || productionBomId <= 0) return false;
+    const saved = (bomComponents[productionBomId] ?? []).find(
+      (component) => component.component_item_id === line.itemId,
+    );
+    const perUnit = toPerUnit(productionStock(line).bulk, productionQuantity, outputQuantity);
+    if (!saved) return perUnit > 0;
+    return (
+      Math.abs(saved.quantity_required - perUnit) > 1e-9 ||
+      Math.abs((saved.wastage_percent ?? 0) - (line.wastagePercent ?? 0)) > 1e-9
+    );
+  }
 
-  /** Packing-material rows; `includeUnpacked` adds the bulk item, which a
-   *  packing BOM stores as its one finished-good line. */
-  function packingLinesEditor(includeUnpacked: boolean) {
+  /** The production run's material rows, with live stock and BOM write-back. */
+  function productionRunTable() {
+    const outputQuantity = productionBomId > 0 ? bomOutputQuantity(productionBomId) : 1;
+    const showBom = productionBomId > 0;
     return (
       <>
         <table style={{ marginTop: 16 }} onKeyDown={moveRowFocus}>
           <thead>
             <tr>
-              <th>{includeUnpacked ? "Unpacked / packing material" : "Packing material"}</th>
-              <th className="num">{includeUnpacked ? "Per item" : "Total used"}</th>
+              <th>Raw material</th>
+              <th className="num">Uses this run</th>
+              {showBom && <th className="num">BOM / unit</th>}
+              <th className="num">In stock</th>
+              <th className="num">After</th>
+              {showBom && <th>Update BOM</th>}
               <th />
             </tr>
           </thead>
           <tbody>
-            {packingLines.map((line) => (
-              <tr key={line.key}>
-                <td>
-                  <SearchableSelect
-                    value={String(line.itemId)}
-                    autoFocus={addedPacking.current && line.key === packingLines.at(-1)?.key}
-                    ariaLabel="Packing material"
-                    onChange={(next) => updatePackingLine(line.key, { itemId: Number(next) })}
-                    placeholder="Select packing material..."
-                    emptyText="No matching packing material"
-                    options={optionsFor(
-                      includeUnpacked
-                        ? [...finishedGoods, ...packingMaterials]
-                        : packingMaterials,
+            {productionLines.map((line) => {
+              const stock = productionStock(line);
+              const unit = itemUnit(line.itemId);
+              const used = stock.error ? 0 : stock.bulk * (1 + (line.wastagePercent ?? 0) / 100);
+              const onHand = items.find((item) => item.id === line.itemId)?.current_stock ?? 0;
+              const after = onHand - used;
+              const changed = bomLineChanged(line, outputQuantity);
+              const saved = (bomComponents[productionBomId] ?? []).find(
+                (component) => component.component_item_id === line.itemId,
+              );
+              return (
+                <tr key={line.key}>
+                  <td>
+                    <SearchableSelect
+                      value={String(line.itemId)}
+                      autoFocus={addedProduction.current && line.key === productionLines.at(-1)?.key}
+                      ariaLabel="Raw material"
+                      onChange={(next) => selectProductionItem(line.key, next)}
+                      placeholder="Select..."
+                      emptyText="No matching item"
+                      options={optionsFor(rawMaterials)}
+                    />
+                  </td>
+                  <td className="num">
+                    <div className="row" style={{ justifyContent: "flex-end" }}>
+                      <NumberInput
+                        min="0"
+                        step="0.001"
+                        aria-label="Uses this run"
+                        value={line.quantityRequired}
+                        onChange={(e) =>
+                          updateProductionLine(line.key, {
+                            quantityRequired: Number(e.target.value),
+                          })
+                        }
+                        style={{ width: 110 }}
+                      />
+                      {/* A native select keeps ↑/↓ for its options instead of
+                          the table's row navigation. */}
+                      {hasKnownUnit(unit) ? (
+                        <select
+                          value={line.quantityUnit ?? defaultPackUnit(unit)}
+                          onChange={(e) =>
+                            updateProductionLine(line.key, {
+                              quantityUnit: e.target.value as PackUnit,
+                            })
+                          }
+                          aria-label="Consumed unit"
+                          onKeyDown={(event) => event.stopPropagation()}
+                        >
+                          {PACK_UNITS.map((packUnit) => (
+                            <option key={packUnit} value={packUnit}>
+                              {PACK_UNIT_LABELS[packUnit]}
+                            </option>
+                          ))}
+                        </select>
+                      ) : (
+                        <span className="badge">{unit}</span>
+                      )}
+                    </div>
+                  </td>
+                  {showBom && (
+                    <td className="num">
+                      {saved ? (
+                        <span className="badge">
+                          {formatMeasure(saved.quantity_required, unit)}
+                        </span>
+                      ) : (
+                        <span className="sub" style={{ fontSize: 12 }}>
+                          new
+                        </span>
+                      )}
+                    </td>
+                  )}
+                  <td className="num">
+                    {line.itemId > 0 && (
+                      <span className="badge">
+                        {quantity(onHand)} {unit}
+                      </span>
                     )}
-                  />
-                </td>
-                <td className="num">
-                  <NumberInput
-                    min="0"
-                    step="0.001"
-                    aria-label={includeUnpacked ? "Per item" : "Total used"}
-                    value={line.quantityRequired}
-                    onChange={(e) =>
-                      updatePackingLine(line.key, {
-                        quantityRequired: Number(e.target.value),
-                      })
-                    }
-                    style={{ width: 140 }}
-                  />
-                </td>
-                <td>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setPackingLines((prev) => prev.filter((l) => l.key !== line.key))
-                    }
-                    disabled={packingLines.length === 1}
-                  >
-                    ✕
-                  </button>
-                </td>
-              </tr>
-            ))}
+                  </td>
+                  <td className="num">
+                    {line.itemId > 0 &&
+                      (after < 0 ? (
+                        <span style={{ color: "var(--danger)", fontSize: 12 }}>
+                          short {quantity(-after)} {unit}
+                        </span>
+                      ) : (
+                        <span className="badge">
+                          {quantity(after)} {unit}
+                        </span>
+                      ))}
+                  </td>
+                  {showBom && (
+                    <td>
+                      {changed ? (
+                        <label style={{ fontSize: 12 }}>
+                          <input
+                            type="checkbox"
+                            aria-label={`Update BOM with ${itemName(line.itemId)}`}
+                            checked={line.updateBom ?? true}
+                            onChange={(e) =>
+                              updateProductionLine(line.key, { updateBom: e.target.checked })
+                            }
+                          />{" "}
+                          update
+                        </label>
+                      ) : null}
+                    </td>
+                  )}
+                  <td>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setProductionLines((prev) => prev.filter((l) => l.key !== line.key))
+                      }
+                      disabled={productionLines.length === 1}
+                    >
+                      ✕
+                    </button>
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+        <button
+          type="button"
+          style={{ marginTop: 12 }}
+          onClick={() => {
+            addedProduction.current = true;
+            setProductionLines((prev) => [...prev, newComponent()]);
+          }}
+        >
+          Add raw material
+        </button>
+      </>
+    );
+  }
+
+  /** Whether a packing run line's figure differs from the BOM it came from. */
+  function packingBomChanged(line: ComponentDraft, outputQuantity: number): boolean {
+    if (line.itemId <= 0 || packingBomId <= 0) return false;
+    const saved = (bomComponents[packingBomId] ?? []).find(
+      (component) => component.component_item_id === line.itemId,
+    );
+    const perUnit = toPerUnit(line.quantityRequired, packingQuantity, outputQuantity);
+    if (!saved) return perUnit > 0;
+    return (
+      Math.abs(saved.quantity_required - perUnit) > 1e-9 ||
+      Math.abs((saved.wastage_percent ?? 0) - (line.wastagePercent ?? 0)) > 1e-9
+    );
+  }
+
+  /** Packing run rows: this run's totals, live stock and BOM write-back.
+   *  `showBom` adds the per-unit recipe and the update tick. */
+  function packingRunTable(showBom: boolean) {
+    const outputQuantity = packingBomId > 0 ? bomOutputQuantity(packingBomId) : 1;
+    return (
+      <>
+        <table style={{ marginTop: 16 }} onKeyDown={moveRowFocus}>
+          <thead>
+            <tr>
+              <th>{showBom ? "Unpacked / packing material" : "Packing material"}</th>
+              <th className="num">Uses this run</th>
+              {showBom && <th className="num">BOM / unit</th>}
+              <th className="num">In stock</th>
+              <th className="num">After</th>
+              {showBom && <th>Update BOM</th>}
+              <th />
+            </tr>
+          </thead>
+          <tbody>
+            {packingLines.map((line) => {
+              const used = line.quantityRequired * (1 + (line.wastagePercent ?? 0) / 100);
+              const onHand = items.find((item) => item.id === line.itemId)?.current_stock ?? 0;
+              const after = onHand - used;
+              const changed = packingBomChanged(line, outputQuantity);
+              const saved = (bomComponents[packingBomId] ?? []).find(
+                (component) => component.component_item_id === line.itemId,
+              );
+              const unit = itemUnit(line.itemId);
+              return (
+                <tr key={line.key}>
+                  <td>
+                    <SearchableSelect
+                      value={String(line.itemId)}
+                      autoFocus={addedPacking.current && line.key === packingLines.at(-1)?.key}
+                      ariaLabel="Packing material"
+                      onChange={(next) => updatePackingLine(line.key, { itemId: Number(next) })}
+                      placeholder="Select packing material..."
+                      emptyText="No matching packing material"
+                      options={optionsFor(
+                        showBom ? [...finishedGoods, ...packingMaterials] : packingMaterials,
+                      )}
+                    />
+                  </td>
+                  <td className="num">
+                    <NumberInput
+                      min="0"
+                      step="0.001"
+                      aria-label="Uses this run"
+                      value={line.quantityRequired}
+                      onChange={(e) =>
+                        updatePackingLine(line.key, {
+                          quantityRequired: Number(e.target.value),
+                        })
+                      }
+                      style={{ width: 140 }}
+                    />
+                  </td>
+                  {showBom && (
+                    <td className="num">
+                      {saved ? (
+                        <span className="badge">
+                          {formatMeasure(saved.quantity_required, unit)}
+                        </span>
+                      ) : (
+                        <span className="sub" style={{ fontSize: 12 }}>
+                          new
+                        </span>
+                      )}
+                    </td>
+                  )}
+                  <td className="num">
+                    {line.itemId > 0 && (
+                      <span className="badge">
+                        {quantity(onHand)} {unit}
+                      </span>
+                    )}
+                  </td>
+                  <td className="num">
+                    {line.itemId > 0 &&
+                      (after < 0 ? (
+                        <span style={{ color: "var(--danger)", fontSize: 12 }}>
+                          short {quantity(-after)} {unit}
+                        </span>
+                      ) : (
+                        <span className="badge">
+                          {quantity(after)} {unit}
+                        </span>
+                      ))}
+                  </td>
+                  {showBom && (
+                    <td>
+                      {changed ? (
+                        <label style={{ fontSize: 12 }}>
+                          <input
+                            type="checkbox"
+                            aria-label={`Update BOM with ${itemName(line.itemId)}`}
+                            checked={line.updateBom ?? true}
+                            onChange={(e) =>
+                              updatePackingLine(line.key, { updateBom: e.target.checked })
+                            }
+                          />{" "}
+                          update
+                        </label>
+                      ) : null}
+                    </td>
+                  )}
+                  <td>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setPackingLines((prev) => prev.filter((l) => l.key !== line.key))
+                      }
+                      disabled={packingLines.length === 1}
+                    >
+                      ✕
+                    </button>
+                  </td>
+                </tr>
+              );
+            })}
           </tbody>
         </table>
         <button
@@ -1471,7 +1711,7 @@ export default function ManufacturingPage() {
                   step="0.001"
                   aria-label="Items generated"
                   value={productionQuantity}
-                  onChange={(e) => setProductionQuantity(Number(e.target.value))}
+                  onChange={(e) => changeProductionQuantity(Number(e.target.value))}
                   style={{ width: 140 }}
                 />
               </div>
@@ -1487,31 +1727,35 @@ export default function ManufacturingPage() {
 
             {productionBomId > 0 ? (
               <div style={{ marginTop: 16 }}>
-                <strong>Components from this BOM</strong>{" "}
-                {formulationBoms
-                  .filter((b) => b.id === productionBomId)
-                  .map((bom) => (
-                    <button key={bom.id} type="button" onClick={() => void startEditBom(bom)}>
-                      Edit this BOM
-                    </button>
-                  ))}
-                {editingOrderId === null && bomComponentList(productionBomId)}
-                {editingOrderId !== null && (
-                  <div style={{ marginTop: 12 }}>
-                    <p style={{ opacity: 0.7, fontSize: 12 }}>
-                      Change the rows below to edit this order's raw materials. Other orders keep
-                      the original BOM; this order saves its own copy.
-                    </p>
-                    {productionLinesEditor}
-                  </div>
-                )}
+                <div className="row" style={{ alignItems: "center", gap: 8 }}>
+                  <strong>This run's raw materials</strong>
+                  {formulationBoms
+                    .filter((bom) => bom.id === productionBomId)
+                    .map((bom) => (
+                      <button key={bom.id} type="button" onClick={() => void startEditBom(bom)}>
+                        Edit this BOM
+                      </button>
+                    ))}
+                  <button
+                    type="button"
+                    onClick={() => void updateBomFromRun("production")}
+                    title="Write the ticked lines into the BOM (unticked lines stay on this run only)"
+                  >
+                    Update BOM from this run
+                  </button>
+                </div>
+                <p style={{ opacity: 0.7, fontSize: 12, marginTop: 6 }}>
+                  Set what this run uses. A line changed from the BOM gets a tick — untick it to
+                  keep the run's figure out of the recipe. 0 skips that material for this run.
+                </p>
+                {productionRunTable()}
               </div>
             ) : (
               <>
                 <p style={{ opacity: 0.7, fontSize: 12 }}>
-                  No BOM selected: enter each raw material's amount per item. The numbers are saved
-                  as typed and stock is deducted as per item × items generated on production. The
-                  output item {UNPACKED_PREFIX}
+                  No BOM selected: enter the total each raw material will use this run. The numbers
+                  are saved as the run's own recipe (per item) and stock is deducted on production.
+                  The output item {UNPACKED_PREFIX}
                   {productionBomName.trim() || "<BOM name>"} is created in inventory. Type each raw
                   material in g/ml or kg/lit — stock is deducted in the item's own unit.
                 </p>
@@ -1526,110 +1770,7 @@ export default function ManufacturingPage() {
                     />
                   </div>
                 </div>
-                <table style={{ marginTop: 16 }} onKeyDown={moveRowFocus}>
-                  <thead>
-                    <tr>
-                      <th>Raw material</th>
-                      <th className="num">Per item</th>
-                      <th className="num">Stock quantity</th>
-                      <th />
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {productionLines.map((line) => {
-                      const stock = productionStock(line);
-                      const unit = itemUnit(line.itemId);
-                      return (
-                        <tr key={line.key}>
-                          <td>
-                            <SearchableSelect
-                              value={String(line.itemId)}
-                              autoFocus={
-                                addedProduction.current && line.key === productionLines.at(-1)?.key
-                              }
-                              ariaLabel="Raw material"
-                              onChange={(next) => selectProductionItem(line.key, next)}
-                              placeholder="Select..."
-                              emptyText="No matching item"
-                              options={optionsFor(rawMaterials)}
-                            />
-                          </td>
-                          <td className="num">
-                            <div className="row" style={{ justifyContent: "flex-end" }}>
-                              <NumberInput
-                                min="0"
-                                step="0.001"
-                                aria-label="Per item"
-                                value={line.quantityRequired}
-                                onChange={(e) =>
-                                  updateProductionLine(line.key, {
-                                    quantityRequired: Number(e.target.value),
-                                  })
-                                }
-                                style={{ width: 110 }}
-                              />
-                              {/* A native select keeps ↑/↓ for its options instead of
-                                  the table's row navigation. */}
-                              {hasKnownUnit(unit) ? (
-                                <select
-                                  value={line.quantityUnit ?? defaultPackUnit(unit)}
-                                  onChange={(e) =>
-                                    updateProductionLine(line.key, {
-                                      quantityUnit: e.target.value as PackUnit,
-                                    })
-                                  }
-                                  aria-label="Consumed unit"
-                                  onKeyDown={(event) => event.stopPropagation()}
-                                >
-                                  {PACK_UNITS.map((packUnit) => (
-                                    <option key={packUnit} value={packUnit}>
-                                      {PACK_UNIT_LABELS[packUnit]}
-                                    </option>
-                                  ))}
-                                </select>
-                              ) : (
-                                <span className="badge">{unit}</span>
-                              )}
-                            </div>
-                          </td>
-                          <td className="num">
-                            {line.itemId > 0 &&
-                              (stock.error ? (
-                                <span style={{ color: "var(--danger)", fontSize: 12 }}>
-                                  {stock.error}
-                                </span>
-                              ) : (
-                                <span className="badge">
-                                  {quantity(stock.bulk)} {unit}
-                                </span>
-                              ))}
-                          </td>
-                          <td>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setProductionLines((prev) => prev.filter((l) => l.key !== line.key))
-                              }
-                              disabled={productionLines.length === 1}
-                            >
-                              ✕
-                            </button>
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-                <button
-                  type="button"
-                  style={{ marginTop: 12 }}
-                  onClick={() => {
-                    addedProduction.current = true;
-                    setProductionLines((prev) => [...prev, newComponent()]);
-                  }}
-                >
-                  Add raw material
-                </button>
+                {productionRunTable()}
               </>
             )}
 
@@ -1756,7 +1897,7 @@ export default function ManufacturingPage() {
                   step="1"
                   aria-label="Items generated"
                   value={packingQuantity}
-                  onChange={(e) => setPackingQuantity(Number(e.target.value))}
+                  onChange={(e) => changePackingQuantity(Number(e.target.value))}
                   style={{ width: 120 }}
                 />
               </div>
@@ -1772,24 +1913,28 @@ export default function ManufacturingPage() {
 
             {packingBomId > 0 ? (
               <div style={{ marginTop: 16 }}>
-                <strong>Components from this BOM</strong>{" "}
-                {packingBoms
-                  .filter((b) => b.id === packingBomId)
-                  .map((bom) => (
-                    <button key={bom.id} type="button" onClick={() => void startEditBom(bom)}>
-                      Edit this BOM
-                    </button>
-                  ))}
-                {editingPackingOrderId === null && bomComponentList(packingBomId)}
-                {editingPackingOrderId !== null && (
-                  <div style={{ marginTop: 12 }}>
-                    <p style={{ opacity: 0.7, fontSize: 12 }}>
-                      Change the rows below to edit this order's unpacked material and packaging.
-                      Other orders keep the original BOM; this order saves its own copy.
-                    </p>
-                    {packingLinesEditor(true)}
-                  </div>
-                )}
+                <div className="row" style={{ alignItems: "center", gap: 8 }}>
+                  <strong>This run's unpacked item and packing materials</strong>
+                  {packingBoms
+                    .filter((b) => b.id === packingBomId)
+                    .map((bom) => (
+                      <button key={bom.id} type="button" onClick={() => void startEditBom(bom)}>
+                        Edit this BOM
+                      </button>
+                    ))}
+                  <button
+                    type="button"
+                    onClick={() => void updateBomFromRun("packing")}
+                    title="Write the ticked lines into the BOM (unticked lines stay on this run only)"
+                  >
+                    Update BOM from this run
+                  </button>
+                </div>
+                <p style={{ opacity: 0.7, fontSize: 12, marginTop: 6 }}>
+                  Set what this run uses. A line changed from the BOM gets a tick — untick it to
+                  keep the run's figure out of the recipe. 0 skips that material for this run.
+                </p>
+                {packingRunTable(true)}
               </div>
             ) : (
               <>
@@ -1860,67 +2005,7 @@ export default function ManufacturingPage() {
                     )}
                   </div>
                 </div>
-                <table style={{ marginTop: 16 }} onKeyDown={moveRowFocus}>
-                  <thead>
-                    <tr>
-                      <th>Packing material</th>
-                      <th className="num">Total used</th>
-                      <th />
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {packingLines.map((line) => (
-                      <tr key={line.key}>
-                        <td>
-                          <SearchableSelect
-                            value={String(line.itemId)}
-                            autoFocus={addedPacking.current && line.key === packingLines.at(-1)?.key}
-                            ariaLabel="Packing material"
-                            onChange={(next) => updatePackingLine(line.key, { itemId: Number(next) })}
-                            placeholder="Select packing material..."
-                            emptyText="No matching packing material"
-                            options={optionsFor(packingMaterials)}
-                          />
-                        </td>
-                        <td className="num">
-                          <NumberInput
-                            min="0"
-                            step="0.001"
-                            aria-label="Total used"
-                            value={line.quantityRequired}
-                            onChange={(e) =>
-                              updatePackingLine(line.key, {
-                                quantityRequired: Number(e.target.value),
-                              })
-                            }
-                            style={{ width: 140 }}
-                          />
-                        </td>
-                        <td>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setPackingLines((prev) => prev.filter((l) => l.key !== line.key))
-                            }
-                            disabled={packingLines.length === 1}
-                          >
-                            ✕
-                          </button>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-                <button
-                  type="button"
-                  style={{ marginTop: 12 }}
-                  onClick={() => {
-                    addedPacking.current = true;
-                    setPackingLines((prev) => [...prev, newComponent()]);
-                  }}
-                >
-                  Add packing material
-                </button>
+                {packingRunTable(false)}
               </>
             )}
 
@@ -2217,16 +2302,16 @@ export default function ManufacturingPage() {
                   </tr>
                 </thead>
                 <tbody>
-                  {orderView.bomComponents.map((line) => (
-                    <tr key={line.id}>
-                      <td>{itemName(line.component_item_id)}</td>
+                  {orderView.components.map((line) => (
+                    <tr key={line.componentItemId}>
+                      <td>{itemName(line.componentItemId)}</td>
                       <td className="num">
-                        {formatMeasure(line.quantity_required, itemUnit(line.component_item_id))}
+                        {formatMeasure(line.quantityRequired, itemUnit(line.componentItemId))}
                       </td>
-                      <td className="num">{line.wastage_percent}%</td>
+                      <td className="num">{line.wastagePercent}%</td>
                     </tr>
                   ))}
-                  {orderView.bomComponents.length === 0 && (
+                  {orderView.components.length === 0 && (
                     <tr>
                       <td colSpan={3} className="sub">
                         No recipe lines.

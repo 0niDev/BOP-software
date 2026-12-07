@@ -168,6 +168,9 @@ const ADDED_COLUMNS: ReadonlyArray<readonly [table: string, column: string, defi
   ["bill_of_materials", "phase", "TEXT"],
   // Date-wise party opening: invoices before it do not move the party balance.
   ["parties", "opening_balance_date", "TEXT"],
+  // Per-run recipe saved on the order, so editing it never clones a BOM.
+  ["production_orders", "components_json", "TEXT"],
+  ["packing_orders", "components_json", "TEXT"],
 ];
 
 async function ensureColumns(db: SqlDatabase): Promise<void> {

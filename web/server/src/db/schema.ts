@@ -484,6 +484,9 @@ CREATE TABLE IF NOT EXISTS production_orders (
     updated_at          TEXT,
     completed_at        TEXT,
     is_ghost            INTEGER NOT NULL DEFAULT 0,
+    -- This run's recipe (JSON), per output unit like the BOM it came from.
+    -- NULL = old order, use the BOM. Editing a run never rewrites the BOM.
+    components_json     TEXT,
     UNIQUE (company_id, order_number)
 );
 
@@ -515,6 +518,8 @@ CREATE TABLE IF NOT EXISTS packing_orders (
     created_at          TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at          TEXT,
     completed_at        TEXT,
+    -- This run's recipe (JSON), per output unit like the BOM it came from.
+    components_json     TEXT,
     UNIQUE (company_id, order_number)
 );
 

@@ -321,33 +321,37 @@ export interface ExpenseReportRow {
   isHeading: boolean;
 }
 
-/** One party paid during the period, and the vouchers that paid them. */
-export interface ExpensePartyPayment {
-  /** The party; `null` when no line or source could name one. */
-  partyId: number | null;
-  name: string;
-  partyType: PartyType | null;
+/** Which of the three payout sections a voucher belongs to. */
+export type CashFlowSectionKey = "JV" | "EV" | "INVOICE";
+
+/** One voucher that paid money out of cash or bank. */
+export interface CashFlowVoucher {
+  /** Voucher the user recognises: JV-, EV-, PV-, or the purchase invoice number. */
+  voucherNumber: string;
+  date: string;
+  /** Party paid, when the voucher or its source document names one. */
+  party: string | null;
+  /** Narration, or the expense's own description when it has one. */
+  description: string;
+  /** Money that left cash and bank on this voucher. */
   amount: number;
-  /** Voucher numbers that made up the amount, in date order. */
-  vouchers: string[];
 }
 
-/** One source of money leaving the cash and bank accounts. */
-export interface ExpenseReconciliationLine {
-  source: string;
+/** One of the three payouts the report reconciles: JVs, EVs and invoice payments. */
+export interface CashFlowSection {
+  key: CashFlowSectionKey;
   label: string;
-  amount: number;
+  vouchers: CashFlowVoucher[];
+  total: number;
 }
 
-/** Cash and bank movement in the period, split by what caused it. */
-export interface ExpenseReconciliation {
-  /** Every credit to a cash or bank account. */
+/** Money out of cash and bank, split the way the report prints it. */
+export interface CashFlowSummary {
+  sections: CashFlowSection[];
+  /** Money out across the three sections. */
   outTotal: number;
-  /** Every debit to a cash or bank account (receipts, refunds, transfers in). */
+  /** Money in over the same cash and bank accounts. */
   inTotal: number;
-  cashOut: number;
-  bankOut: number;
-  lines: ExpenseReconciliationLine[];
 }
 
 /** Money spent in a period, taken from the expense accounts' trial-balance movement. */
@@ -365,12 +369,8 @@ export interface ExpenseReportResult {
   monthTotals: number[];
   /** Leaf lines that spent money in the period. */
   count: number;
-  /** Every party paid in the period, suppliers and customers alike. */
-  partyPayments: ExpensePartyPayment[];
-  /** Sum of `partyPayments`. Kept out of `total` so nothing is counted twice. */
-  partyPaymentsTotal: number;
-  /** Cash and bank movement, split by source, for tying to the cash book. */
-  reconciliation: ExpenseReconciliation;
+  /** Money out of cash and bank, split into JVs, EVs and invoice payments. */
+  cashFlow: CashFlowSummary;
 }
 
 /**
@@ -2457,19 +2457,20 @@ export class ReportService {
   }
 
   /**
-   * Expenses for a period: every expense account with movement in it, at the
+   * Cash Flow for a period: every expense account with movement in it, at the
    * exact figures the trial balance carries (debit − credit for the period,
    * display codes included), so the report always ties back to the TB's
    * Expenses section. Zero-movement accounts are left out, matching the
    * printed report; the total is the sum of what is listed.
    *
    * Cost of Goods Sold is not printed as one lump: it is broken out by where
-   * the cost came from (finished goods sold, materials consumed, an inventory
-   * Cost of Goods Sold is valued the way the printed P&L note 21 values it:
-   * materials consumed by the production and packing orders, not the periodic
-   * book COGS. The two material rows stand in for those accounts; every cash
-   * payment to a supplier in the period is listed too, one line per payment,
-   * and counts in the total.
+   * the cost came from. It is valued the way the printed P&L note 21 values
+   * it: materials consumed by the production and packing orders, not the
+   * periodic book COGS. The two material rows stand in for those accounts.
+   *
+   * Below the expense total, money out of cash and bank is split into the three
+   * payouts the report prints — journal vouchers, expense vouchers and invoice
+   * payments — each carrying the vouchers that make up its total.
    *
    * Each row also carries its period movement split into the twelve calendar
    * months of the report year — the monthly columns of the printed expense
@@ -2649,8 +2650,7 @@ export class ReportService {
       ),
     );
 
-    const partyPayments = await this.partyPaymentRows(from, to);
-    const reconciliation = await this.cashReconciliation(from, to);
+    const cashFlow = await this.cashFlowSummary(from, to);
 
     return {
       from: from ?? null,
@@ -2661,42 +2661,54 @@ export class ReportService {
       total: toStorage(total),
       monthTotals,
       count: own.size + cogsRows.length,
-      partyPayments,
-      partyPaymentsTotal: toStorage(
-        partyPayments.reduce((sum, payment) => sum.plus(payment.amount), new Decimal(0)),
-      ),
-      reconciliation,
+      cashFlow,
     };
   }
 
   /**
-   * Every party paid in the period — suppliers and customers alike. One
-   * journal entry is one voucher; its party is the line's tag, else the
-   * purchase invoice's supplier, else the expense/payment/receipt party.
+   * Money out of cash and bank in the period, split into the three payouts the
+   * report prints: journal vouchers (manual JVs), expense vouchers (EVs) and
+   * invoice payments (purchase invoices paid at the till, and the supplier
+   * settlements PVs). Each section carries its vouchers so the total can be
+   * followed down to the document.
    *
    * A manual voucher that was reversed is netted against its reversal (the
    * reversal's reference is the original's voucher number), so a reversed
-   * payment disappears from the party's total instead of being counted out
-   * while the money that came back is ignored as an inflow.
+   * payment disappears instead of being counted out while the money that came
+   * back is ignored.
    */
-  private async partyPaymentRows(
+  private async cashFlowSummary(
     from?: string | null,
     to?: string | null,
-  ): Promise<ExpensePartyPayment[]> {
+  ): Promise<CashFlowSummary> {
+    const sections: CashFlowSection[] = [
+      { key: "JV", label: "Journal Vouchers (JV)", vouchers: [], total: 0 },
+      { key: "EV", label: "Expense Vouchers (EV)", vouchers: [], total: 0 },
+      { key: "INVOICE", label: "Invoice Payments", vouchers: [], total: 0 },
+    ];
     const money = await this.moneyAccountIds();
     const ids = [...new Set([...money.cash, ...money.bank])];
-    if (ids.length === 0) return [];
+    if (ids.length === 0) return { sections, outTotal: 0, inTotal: 0 };
+
     const marks = ids.map(() => "?").join(", ");
     const rows = await this.db.all<{
       id: number;
       voucher_number: string;
       entry_date: string;
       reference_no: string | null;
+      narration: string | null;
+      voucher_type: string;
+      source_table: string | null;
       is_manual: number;
       party_id: number | null;
+      expense_voucher: string | null;
+      expense_description: string | null;
+      invoice_number: string | null;
       amount: number;
+      in_amount: number;
     }>(
       `SELECT je.id, je.voucher_number, je.entry_date, je.reference_no,
+              je.narration, je.voucher_type, je.source_table,
               CASE WHEN je.voucher_type = 'JOURNAL' AND je.source_table = 'journal_entries'
                    THEN 1 ELSE 0 END AS is_manual,
               COALESCE(
@@ -2709,7 +2721,17 @@ export class ReportService {
                 (SELECT r.party_id FROM receipts r
                   WHERE je.source_table = 'receipts' AND r.id = je.source_id)
               ) AS party_id,
-              ROUND(SUM(jel.credit - jel.debit), 2) AS amount
+              (SELECT e.voucher_number FROM expenses e
+                WHERE je.source_table = 'expenses' AND e.id = je.source_id) AS expense_voucher,
+              (SELECT e.description FROM expenses e
+                WHERE je.source_table = 'expenses' AND e.id = je.source_id) AS expense_description,
+              (SELECT pi.invoice_number FROM purchase_invoices pi
+                WHERE je.source_table = 'purchase_invoices' AND pi.id = je.source_id) AS invoice_number,
+              -- Net movement of the voucher through cash and bank: a payout is
+              -- positive, a reversal of one is negative and nets it out.
+              ROUND(SUM(jel.credit - jel.debit), 2) AS amount,
+              ROUND(SUM(CASE WHEN jel.debit > jel.credit
+                             THEN jel.debit - jel.credit ELSE 0 END), 2) AS in_amount
          FROM journal_entries je
          JOIN journal_entry_lines jel ON jel.journal_entry_id = je.id
         WHERE je.company_id = ? AND je.is_posted = 1
@@ -2720,12 +2742,10 @@ export class ReportService {
         ORDER BY je.entry_date, je.voucher_number`,
       [this.companyId, ...ids, from ?? null, from ?? null, to ?? null, to ?? null],
     );
-    if (rows.length === 0) return [];
 
-    // Match each reversal to the manual voucher it points at, then fold its
-    // (negative) cash movement into that original. Both must fall inside the
-    // reported period: a reversal dated after it leaves the original showing,
-    // which is how the ledger read at that time.
+    // Fold each manual reversal into the voucher it points at; both must fall
+    // inside the period, so a report of an earlier span still shows the
+    // original payout as it then stood.
     const manualByVoucher = new Map(
       rows
         .filter((row) => Number(row.is_manual) === 1)
@@ -2745,123 +2765,64 @@ export class ReportService {
     }
 
     const partyIds = [...new Set(rows.map((row) => row.party_id).filter((id): id is number => id != null))];
-    const parties = new Map<number, { name: string; type: PartyType }>();
+    const parties = new Map<number, string>();
     if (partyIds.length > 0) {
       const marksParty = partyIds.map(() => "?").join(", ");
-      const found = await this.db.all<{ id: number; name: string; party_type: PartyType }>(
-        `SELECT id, name, party_type FROM parties WHERE id IN (${marksParty})`,
+      const found = await this.db.all<{ id: number; name: string }>(
+        `SELECT id, name FROM parties WHERE id IN (${marksParty})`,
         partyIds,
       );
-      for (const party of found) parties.set(party.id, { name: party.name, type: party.party_type });
+      for (const party of found) parties.set(party.id, party.name);
     }
 
-    const byParty = new Map<number | null, ExpensePartyPayment>();
+    const sectionOf = (row: (typeof rows)[number]): CashFlowSectionKey => {
+      if (row.source_table === "expenses" || row.source_table === "expense_settlements") {
+        return "EV";
+      }
+      if (
+        row.source_table === "purchase_invoices" ||
+        row.source_table === "payments" ||
+        row.voucher_type === "PAYMENT"
+      ) {
+        return "INVOICE";
+      }
+      return "JV";
+    };
+
+    let outTotal = 0;
+    let inTotal = 0;
     for (const row of rows) {
+      inTotal += Number(row.in_amount ?? 0);
       if (reversalIds.has(row.id)) continue;
-      // A reversal can only reduce the payment it opposes; a fully reversed
+      // A reversal can only reduce the payout it opposes; a fully reversed
       // voucher nets to zero and drops out of the list altogether.
       const amount = round2(
         Number(row.amount ?? 0) + (reversedByOriginal.get(row.id) ?? 0),
       ).toNumber();
       if (amount <= 0.004) continue;
-      const id = row.party_id ?? null;
-      const party = id == null ? null : parties.get(id);
-      const entry = byParty.get(id) ?? {
-        partyId: id,
-        name: party?.name ?? (id == null ? "Unassigned" : `Party #${id}`),
-        partyType: party?.type ?? null,
-        amount: 0,
-        vouchers: [],
-      };
-      entry.amount = toStorage(round2(entry.amount + amount));
-      entry.vouchers.push(String(row.voucher_number ?? ""));
-      byParty.set(id, entry);
+      const key = sectionOf(row);
+      const section = sections.find((candidate) => candidate.key === key)!;
+      section.vouchers.push({
+        voucherNumber:
+          key === "EV"
+            ? String(row.expense_voucher ?? row.voucher_number)
+            : key === "INVOICE"
+              ? String(row.invoice_number ?? row.voucher_number)
+              : String(row.voucher_number),
+        date: String(row.entry_date),
+        party: row.party_id == null ? null : parties.get(row.party_id) ?? null,
+        description:
+          (key === "EV" ? row.expense_description : null) ?? row.narration ?? "",
+        amount: toStorage(round2(amount)),
+      });
+      section.total = toStorage(round2(section.total + amount));
+      outTotal += amount;
     }
-    return [...byParty.values()].sort((a, b) => b.amount - a.amount);
-  }
 
-  /**
-   * Cash and bank movement in the period, grouped by what caused it. This is
-   * the bridge between the expense report and the cash book: the same journal
-   * lines, split by source instead of by expense head.
-   */
-  private async cashReconciliation(
-    from?: string | null,
-    to?: string | null,
-  ): Promise<ExpenseReconciliation> {
-    const money = await this.moneyAccountIds();
-    const ids = [...new Set([...money.cash, ...money.bank])];
-    if (ids.length === 0) {
-      return { outTotal: 0, inTotal: 0, cashOut: 0, bankOut: 0, lines: [] };
-    }
-    const marks = ids.map(() => "?").join(", ");
-    const cashMarks = money.cash.length > 0 ? money.cash.map(() => "?").join(", ") : "NULL";
-    const rows = await this.db.all<{
-      source: string;
-      out_total: number;
-      in_total: number;
-      cash_out: number;
-    }>(
-      `SELECT COALESCE(NULLIF(je.source_table, ''), je.voucher_type) AS source,
-              ROUND(SUM(CASE WHEN jel.credit > jel.debit
-                             THEN jel.credit - jel.debit ELSE 0 END), 2) AS out_total,
-              ROUND(SUM(CASE WHEN jel.debit > jel.credit
-                             THEN jel.debit - jel.credit ELSE 0 END), 2) AS in_total,
-              ROUND(SUM(CASE WHEN jel.credit > jel.debit
-                              AND jel.account_id IN (${cashMarks})
-                             THEN jel.credit - jel.debit ELSE 0 END), 2) AS cash_out
-         FROM journal_entry_lines jel
-         JOIN journal_entries je ON je.id = jel.journal_entry_id
-        WHERE je.company_id = ? AND je.is_posted = 1
-          AND jel.account_id IN (${marks})
-          AND (? IS NULL OR je.entry_date >= ?)
-          AND (? IS NULL OR je.entry_date <= ?)
-        GROUP BY source
-        ORDER BY out_total DESC`,
-      [
-        ...money.cash,
-        this.companyId,
-        ...ids,
-        from ?? null,
-        from ?? null,
-        to ?? null,
-        to ?? null,
-      ],
-    );
-
-    const label = (source: string): string => {
-      switch (source) {
-        case "expenses":
-          return "Expense vouchers";
-        case "purchase_invoices":
-          return "Purchases paid at invoice";
-        case "payments":
-        case "PAYMENT":
-          return "Payment vouchers";
-        case "receipts":
-        case "RECEIPT":
-          return "Receipts (money in)";
-        case "journal_entries":
-        case "JOURNAL":
-          return "Journal vouchers";
-        default:
-          return source;
-      }
-    };
-
-    const lines = rows
-      .map((row) => ({
-        source: row.source,
-        label: label(row.source),
-        amount: toStorage(round2(Number(row.out_total ?? 0))),
-      }))
-      .filter((line) => line.amount !== 0);
     return {
-      outTotal: toStorage(rows.reduce((sum, row) => sum + Number(row.out_total ?? 0), 0)),
-      inTotal: toStorage(rows.reduce((sum, row) => sum + Number(row.in_total ?? 0), 0)),
-      cashOut: toStorage(rows.reduce((sum, row) => sum + Number(row.cash_out ?? 0), 0)),
-      bankOut: toStorage(rows.reduce((sum, row) => sum + Number(row.out_total ?? 0) - Number(row.cash_out ?? 0), 0)),
-      lines,
+      sections,
+      outTotal: toStorage(round2(outTotal)),
+      inTotal: toStorage(round2(inTotal)),
     };
   }
 

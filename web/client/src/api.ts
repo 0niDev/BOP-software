@@ -40,6 +40,7 @@ import type {
   MaterialsConsumption,
   TagConsumption,
   OpeningBalanceChange,
+  OrderComponent,
   Party,  PartyBalance,
   PartyProductSales,
   PartyType,
@@ -387,6 +388,20 @@ export const api = {
       totalValue: number;
       journalEntryId: number | null;
     }>(`/api/items/${itemId}/opening-stock`, { method: "POST", body: JSON.stringify(body) }),
+  /** Set one item's current stock to a counted quantity (adds or removes FIFO). */
+  setItemStock: (
+    itemId: number,
+    body: { quantityOnHand: number; entryDate?: string | null; reason?: string | null },
+  ) =>
+    request<{
+      itemId: number;
+      itemName: string;
+      before: number;
+      after: number;
+      delta: number;
+      value: number;
+      journalEntryId: number | null;
+    }>(`/api/items/${itemId}/stock`, { method: "POST", body: JSON.stringify(body) }),
   /** Bulk "fix negative stock": real qty on hand + unit cost, one OPENING entry. */
   setStockValues: (body: {
     entryDate?: string;
@@ -767,9 +782,11 @@ export const api = {
     request<{ ok: boolean }>(`/api/boms/${id}`, { method: "DELETE" }),
   productionOrders: () => request<ProductionOrder[]>("/api/production-orders"),
   productionOrder: (id: number) =>
-    request<{ order: ProductionOrder; consumptions: ConsumptionLine[] }>(
-      `/api/production-orders/${id}`,
-    ),
+    request<{
+      order: ProductionOrder;
+      consumptions: ConsumptionLine[];
+      components: OrderComponent[];
+    }>(`/api/production-orders/${id}`),
   createProductionOrder: (body: {
     /** Omit for a manual run, which saves a per-unit BOM from `components`. */
     bomId?: number | null;
@@ -833,7 +850,6 @@ export const api = {
     actualQuantity: number;
     wastageQuantity?: number;
     outputBatchNumber?: string;
-    ignoreStock?: boolean;
   }) =>
     request<{ id: number; productionCost: number; outputBatchNumber: string }>(
       `/api/production-orders/${id}/produce`,
@@ -849,9 +865,11 @@ export const api = {
     }),
   packingOrders: () => request<PackingOrder[]>("/api/packing-orders"),
   packingOrder: (id: number) =>
-    request<{ order: PackingOrder; consumptions: ConsumptionLine[] }>(
-      `/api/packing-orders/${id}`,
-    ),
+    request<{
+      order: PackingOrder;
+      consumptions: ConsumptionLine[];
+      components: OrderComponent[];
+    }>(`/api/packing-orders/${id}`),
   createPackingOrder: (body: {
     /** Omit for a manual run, which saves a per-unit BOM from the totals. */
     bomId?: number | null;
@@ -863,6 +881,12 @@ export const api = {
     unpackedItemId?: number | null;
     unpackedQuantity?: number | null;
     materials?: {
+      componentItemId: number;
+      quantityRequired: number;
+      wastagePercent?: number;
+    }[] | null;
+    /** The run's own recipe (per output unit), kept on the order. */
+    components?: {
       componentItemId: number;
       quantityRequired: number;
       wastagePercent?: number;
@@ -895,6 +919,12 @@ export const api = {
         quantityRequired: number;
         wastagePercent?: number;
       }[] | null;
+      /** The run's own recipe (per output unit), kept on the order. */
+      components?: {
+        componentItemId: number;
+        quantityRequired: number;
+        wastagePercent?: number;
+      }[] | null;
     },
   ) =>
     request<{ ok: boolean }>(`/api/packing-orders/${id}`, {
@@ -921,7 +951,6 @@ export const api = {
     units?: number;
     unpackedQuantity?: number;
     outputBatchNumber?: string;
-    ignoreStock?: boolean;
     materials?: { itemId: number; quantity: number }[];
   }) =>
     request<{ id: number; productionCost: number; outputBatchNumber: string }>(

@@ -81,6 +81,108 @@ describe("ItemService.setStockValues", () => {
   });
 });
 
+describe("ItemService.setCurrentStock", () => {
+  it("adds stock at the purchase price and posts inventory vs retained earnings", async () => {
+    const item = await items.create({
+      itemName: "Counted Up",
+      itemType: "RAW_MATERIAL",
+      purchasePrice: 4,
+    });
+
+    const result = await items.setCurrentStock({ itemId: item.id, quantityOnHand: 10 });
+
+    expect(result).toMatchObject({ before: 0, after: 10, delta: 10, value: 40 });
+    const listed = await items.list();
+    expect(listed.find((row) => row.id === item.id)?.current_stock).toBe(10);
+
+    const inventory = await accountId(ctx.db, "1200");
+    const retained = await accountId(ctx.db, "3100");
+    const lines = await ctx.db.all<{ account_id: number; debit: number; credit: number }>(
+      "SELECT account_id, debit, credit FROM journal_entry_lines WHERE journal_entry_id = ?",
+      [result.journalEntryId],
+    );
+    expect(lines.find((line) => line.account_id === inventory)).toMatchObject({
+      debit: 40,
+      credit: 0,
+    });
+    expect(lines.find((line) => line.account_id === retained)).toMatchObject({
+      debit: 0,
+      credit: 40,
+    });
+  });
+
+  it("removes stock FIFO from the oldest batches at their own cost", async () => {
+    const item = await items.create({ itemName: "Counted Down", itemType: "RAW_MATERIAL" });
+    for (const [number, cost, qty] of [
+      ["B-OLD", 2, 5],
+      ["B-NEW", 3, 5],
+    ] as const) {
+      await insertRow(ctx.db, "stock_batches", {
+        item_id: item.id,
+        warehouse_id: 1,
+        batch_number: number,
+        purchase_price: cost,
+        raw_unit_cost: cost,
+        packing_unit_cost: 0,
+        quantity_in_stock: qty,
+        received_date: "2026-01-01",
+        is_active: 1,
+      });
+    }
+
+    const result = await items.setCurrentStock({ itemId: item.id, quantityOnHand: 6 });
+
+    expect(result).toMatchObject({ before: 10, after: 6, delta: -4, value: 8 });
+    const batches = await ctx.db.all<{ batch_number: string; quantity_in_stock: number }>(
+      "SELECT batch_number, quantity_in_stock FROM stock_batches WHERE item_id = ? ORDER BY id",
+      [item.id],
+    );
+    expect(batches).toEqual([
+      { batch_number: "B-OLD", quantity_in_stock: 1 },
+      { batch_number: "B-NEW", quantity_in_stock: 5 },
+    ]);
+
+    const inventory = await accountId(ctx.db, "1200");
+    const retained = await accountId(ctx.db, "3100");
+    const lines = await ctx.db.all<{ account_id: number; debit: number; credit: number }>(
+      "SELECT account_id, debit, credit FROM journal_entry_lines WHERE journal_entry_id = ?",
+      [result.journalEntryId],
+    );
+    expect(lines.find((line) => line.account_id === retained)).toMatchObject({
+      debit: 8,
+      credit: 0,
+    });
+    expect(lines.find((line) => line.account_id === inventory)).toMatchObject({
+      debit: 0,
+      credit: 8,
+    });
+  });
+
+  it("does nothing when the counted quantity already matches", async () => {
+    const item = await items.create({
+      itemName: "Counted Same",
+      itemType: "RAW_MATERIAL",
+      purchasePrice: 2,
+    });
+    await items.addOpeningStock({ itemId: item.id, quantity: 3, unitCost: 2 });
+
+    const result = await items.setCurrentStock({ itemId: item.id, quantityOnHand: 3 });
+    expect(result).toMatchObject({ before: 3, after: 3, delta: 0, journalEntryId: null });
+  });
+
+  it("rejects a negative count and can zero the stock", async () => {
+    const item = await items.create({ itemName: "Counted Bad", itemType: "RAW_MATERIAL" });
+    await items.addOpeningStock({ itemId: item.id, quantity: 2, unitCost: 1 });
+
+    await expect(
+      items.setCurrentStock({ itemId: item.id, quantityOnHand: -1 }),
+    ).rejects.toBeInstanceOf(ValidationError);
+    await expect(
+      items.setCurrentStock({ itemId: item.id, quantityOnHand: 0 }),
+    ).resolves.toMatchObject({ after: 0 });
+  });
+});
+
 describe("ItemService.reverseStockValues", () => {
   it("lists a saved correction and undoes it, restoring stock and the ledger", async () => {
     const item = await items.create({ itemName: "Undo Raw", itemType: "RAW_MATERIAL" });

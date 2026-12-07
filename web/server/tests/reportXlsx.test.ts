@@ -666,12 +666,12 @@ describe("xlsx report exports", () => {
     expect(report.total).toBe(1750);
 
     const file = await xlsx.expenseReport({ from: "2026-10-01", to: "2026-10-31" });
-    expect(file.fileName).toBe("expenses_2026-10-01_to_2026-10-31.xlsx");
+    expect(file.fileName).toBe("cash-flow_2026-10-01_to_2026-10-31.xlsx");
 
     const files = open(file.buffer);
-    expect(sheetNames(files)).toEqual(["Expenses"]);
+    expect(sheetNames(files)).toEqual(["Cash Flow"]);
     const text = strings(files);
-    expect(text).toContain("Expenses (2)");
+    expect(text).toContain("Cash Flow (2)");
     expect(text).toContain("General & Administrative Expenses");
     for (const row of report.rows) expect(text).toContain(row.code);
     expect(text).toContain("Total Expenses");

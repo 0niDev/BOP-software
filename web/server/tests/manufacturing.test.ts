@@ -345,7 +345,7 @@ describe("ManufacturingService — production", () => {
     );
   });
 
-  it("produces into negative stock when raw material is insufficient", async () => {
+  it("refuses a run that needs more raw material than is on hand", async () => {
     const bom = await mfg.createBom({
       bomName: "Huge batch",
       outputQuantity: 1,
@@ -357,11 +357,13 @@ describe("ManufacturingService — production", () => {
       manufacturingDate: DATE,
     });
     await mfg.startProduction(order.id);
-    const produced = await mfg.produceProduction(order.id, { actualQuantity: 1 });
-    expect(produced.productionCost).toBe(20_000);
-    expect(await batchQty("RM-1-BATCH")).toBe(100 - 1000); // -900
-    const { consumptions } = await mfg.getProductionOrder(order.id);
-    expect(consumptions).toHaveLength(1);
+    await expect(mfg.produceProduction(order.id, { actualQuantity: 1 })).rejects.toThrow(
+      /Not enough stock for this run — Raw Material 1: need 1000 KG, have 100 KG/,
+    );
+    // Nothing left the store and nothing was posted.
+    expect(await batchQty("RM-1-BATCH")).toBe(100);
+    expect((await mfg.getProductionOrder(order.id)).consumptions).toHaveLength(0);
+    expect(await accounting.getJournalEntry("production_orders", order.id)).toBeNull();
   });
 
   it("consumes raw material oldest batch first, each layer at its own price", async () => {
@@ -403,11 +405,11 @@ describe("ManufacturingService — production", () => {
     expect(lines.find((l) => l.account_code === "1200")?.credit).toBe(2_300);
   });
 
-  it("deducts stock even with Ignore stock set, driving the batch negative", async () => {
+  it("uses the last unit of stock and leaves the batch at zero", async () => {
     const bom = await mfg.createBom({
-      bomName: "Ignore stock run",
+      bomName: "Use it all",
       outputQuantity: 1,
-      components: [{ componentItemId: rawItemId, quantityRequired: 1000 }],
+      components: [{ componentItemId: rawItemId, quantityRequired: 100 }],
     });
     const order = await mfg.createProductionOrder({
       bomId: bom.id,
@@ -415,17 +417,56 @@ describe("ManufacturingService — production", () => {
       manufacturingDate: DATE,
     });
     await mfg.startProduction(order.id);
-    const forced = await mfg.produceProduction(order.id, {
-      actualQuantity: 1,
-      ignoreStock: true,
-    });
-    expect(forced.productionCost).toBe(20_000);
-    // 100 on hand, 1000 consumed: the material left the store either way, so the
-    // batch goes negative instead of silently keeping its quantity.
-    expect(await batchQty("RM-1-BATCH")).toBe(-900);
-    const { consumptions } = await mfg.getProductionOrder(order.id);
-    expect(consumptions).toHaveLength(1);
+    const produced = await mfg.produceProduction(order.id, { actualQuantity: 1 });
+    expect(produced.productionCost).toBe(2_000);
+    expect(await batchQty("RM-1-BATCH")).toBe(0);
+    expect((await mfg.getProductionOrder(order.id)).consumptions).toHaveLength(1);
     expect(await accounting.getJournalEntry("production_orders", order.id)).not.toBeNull();
+  });
+
+  it("saves the run's own recipe on the order and skips a zero line", async () => {
+    const otherRawId = await insertRow(ctx.db, "items", {
+      company_id: 1,
+      item_code: "RM-2",
+      item_name: "Raw Material 2",
+      unit: "KG",
+      item_type: "RAW_MATERIAL",
+      purchase_price: 10,
+      selling_price: 0,
+      minimum_stock: 0,
+      maximum_stock: 0,
+      is_active: 1,
+    });
+    const bom = await formulationBom();
+    const order = await mfg.createProductionOrder({
+      bomId: bom.id,
+      plannedQuantity: 10,
+      manufacturingDate: DATE,
+      components: [
+        { componentItemId: rawItemId, quantityRequired: 2 },
+        { componentItemId: otherRawId, quantityRequired: 0 },
+      ],
+    });
+    const detail = await mfg.getProductionOrder(order.id);
+    expect(detail.order.bom_id).toBe(bom.id);
+    expect(detail.components.map((c) => [c.componentItemId, c.quantityRequired])).toEqual([
+      [rawItemId, 2],
+      [otherRawId, 0],
+    ]);
+
+    await mfg.startProduction(order.id);
+    await mfg.produceProduction(order.id, { actualQuantity: 10 });
+    expect(await batchQty("RM-1-BATCH")).toBe(98); // 2 KG used, the 0 line is skipped
+
+    // A non-raw line is not a production material, even at 0.
+    await expect(
+      mfg.createProductionOrder({
+        bomId: bom.id,
+        plannedQuantity: 1,
+        manufacturingDate: DATE,
+        components: [{ componentItemId: packingItemId, quantityRequired: 0 }],
+      }),
+    ).rejects.toBeInstanceOf(ValidationError);
   });
 
   it("reopens a completed production order: materials return, output batch is undone, draft again", async () => {
@@ -545,7 +586,7 @@ describe("ManufacturingService — production", () => {
     expect(await batchQty("FG-FORCED")).toBe(10);
   });
 
-  it("changes a DRAFT order's components without rewriting the shared BOM", async () => {
+  it("keeps a DRAFT order's components on the order, not in a new BOM", async () => {
     const bom = await formulationBom();
     const order = await mfg.createProductionOrder({
       bomId: bom.id,
@@ -563,13 +604,11 @@ describe("ManufacturingService — production", () => {
       components: [{ componentItemId: rawItemId, quantityRequired: 2 }],
     });
 
-    const { order: edited } = await mfg.getProductionOrder(order.id);
-    expect(edited.bom_id).not.toBe(bom.id);
-    const copy = await mfg.getBom(edited.bom_id);
-    expect(copy.bom.bom_name).toBe(`Syrup [${order.orderNumber}]`);
-    expect(copy.bom.finished_item_id).toBe(bom.finishedItemId);
-    expect(copy.components.map((c) => c.quantity_required)).toEqual([2]);
-    // The original recipe is untouched for every other order.
+    const { order: edited, components } = await mfg.getProductionOrder(order.id);
+    expect(edited.bom_id).toBe(bom.id);
+    expect(components.map((c) => c.quantityRequired)).toEqual([2]);
+    // No [ORDER-NUM] copy, and the shared recipe is untouched.
+    expect(await mfg.listBoms(false)).toHaveLength(1);
     expect((await mfg.getBom(bom.id)).components.map((c) => c.quantity_required)).toEqual([5]);
 
     await mfg.startProduction(order.id);
@@ -967,7 +1006,7 @@ describe("ManufacturingService — packing", () => {
     ).rejects.toBeInstanceOf(ValidationError);
   });
 
-  it("packs into negative stock when packing material is insufficient", async () => {
+  it("refuses to pack more material than is on hand", async () => {
     const { bom } = await producedBulk();
     const order = await mfg.createPackingOrder({
       packingBomName: "Too many bottles",
@@ -979,29 +1018,13 @@ describe("ManufacturingService — packing", () => {
       materials: [{ componentItemId: packingItemId, quantityRequired: 500 }],
     });
     await mfg.startPacking(order.id);
-    const packed = await mfg.packPackingOrder(order.id);
-    expect(packed.productionCost).toBe(1100); // 10 @10 + 500 @2
-    expect(await batchQty("PM-1-BATCH")).toBe(100 - 500); // -400
-    expect((await mfg.getPackingOrder(order.id)).consumptions).toHaveLength(2);
-  });
-
-  it("deducts packing stock even with Ignore stock set, driving the batch negative", async () => {
-    const { bom } = await producedBulk();
-    const order = await mfg.createPackingOrder({
-      packingBomName: "Too many bottles",
-      plannedQuantity: 10,
-      manufacturingDate: DATE,
-      outputItemId: ctx.ids.itemId,
-      unpackedItemId: bom.finishedItemId,
-      unpackedQuantity: 10,
-      materials: [{ componentItemId: packingItemId, quantityRequired: 500 }],
-    });
-    await mfg.startPacking(order.id);
-    const forced = await mfg.packPackingOrder(order.id, { ignoreStock: true });
-    expect(forced.productionCost).toBe(1100); // 10 @10 + 500 @2
-    // 100 on hand, 500 consumed: negative rather than unchanged.
-    expect(await batchQty("PM-1-BATCH")).toBe(-400);
-    expect((await mfg.getPackingOrder(order.id)).consumptions).toHaveLength(2);
+    await expect(mfg.packPackingOrder(order.id)).rejects.toThrow(
+      /Not enough stock for this run — Bottle 1 Lit: need 500 UNIT, have 100 UNIT/,
+    );
+    expect(await batchQty("PM-1-BATCH")).toBe(100);
+    expect(await batchQty("BULK-1")).toBe(10);
+    expect((await mfg.getPackingOrder(order.id)).consumptions).toHaveLength(0);
+    expect(await accounting.getJournalEntry("packing_orders", order.id)).toBeNull();
   });
 
   it("deletes a draft packing order and refuses to delete its BOM while it exists", async () => {
@@ -1059,7 +1082,7 @@ describe("ManufacturingService — packing", () => {
     expect(await batchQty("PM-1-BATCH")).toBe(100);
   });
 
-  it("changes a DRAFT packing order's components without rewriting the shared BOM", async () => {
+  it("keeps a DRAFT packing order's components on the order, not in a new BOM", async () => {
     const { bom } = await producedBulk();
     const packing = await mfg.createPackingOrder({
       packingBomName: "Editable pack",
@@ -1073,23 +1096,26 @@ describe("ManufacturingService — packing", () => {
     await mfg.startPacking(packing.id);
     await mfg.packPackingOrder(packing.id);
     await mfg.reopenPackingOrder(packing.id);
+    const bomsBefore = (await mfg.listBoms(false)).length;
 
     await mfg.updatePackingOrder(packing.id, {
       bomId: packing.bomId,
       plannedQuantity: 10,
       manufacturingDate: DATE,
-      materials: [
+      components: [
         { componentItemId: bom.finishedItemId, quantityRequired: 1 },
         { componentItemId: packingItemId, quantityRequired: 0.5 },
       ],
     });
 
-    const { order } = await mfg.getPackingOrder(packing.id);
-    expect(order.bom_id).not.toBe(packing.bomId);
-    const copy = await mfg.getBom(order.bom_id);
-    expect(copy.bom.bom_name).toBe(`Editable pack [${packing.orderNumber}]`);
-    expect(copy.bom.finished_item_id).toBe(ctx.ids.itemId);
-    expect(copy.components.map((c) => c.quantity_required).sort()).toEqual([0.5, 1]);
+    const { order, components } = await mfg.getPackingOrder(packing.id);
+    expect(order.bom_id).toBe(packing.bomId);
+    expect(components.map((c) => [c.componentItemId, c.quantityRequired]).sort()).toEqual([
+      [packingItemId, 0.5],
+      [bom.finishedItemId, 1],
+    ]);
+    // No [ORDER-NUM] copy, and the shared recipe is untouched.
+    expect(await mfg.listBoms(false)).toHaveLength(bomsBefore);
     expect(
       (await mfg.getBom(packing.bomId)).components.map((c) => c.quantity_required).sort(),
     ).toEqual([1, 1]);

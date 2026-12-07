@@ -72,6 +72,25 @@ export interface StockValuesResult {
   }>;
 }
 
+export interface SetCurrentStockInput {
+  itemId: number;
+  /** The real quantity on hand. The difference from stock is added or removed. */
+  quantityOnHand: number;
+  entryDate?: string | null;
+  reason?: string | null;
+  createdBy?: number | null;
+}
+
+export interface SetCurrentStockResult {
+  itemId: number;
+  itemName: string;
+  before: number;
+  after: number;
+  delta: number;
+  value: number;
+  journalEntryId: number | null;
+}
+
 export interface StockValueLineRow {
   id: number;
   entry_id: number;
@@ -594,6 +613,158 @@ export class ItemService {
       ]);
 
       return { entryId, journalEntryId, totalValue: toStorage(total), entries };
+    });
+  }
+
+  /**
+   * Set one item's current stock to what the operator counted. The difference
+   * is added as a new batch or removed FIFO from the oldest batches. The value
+   * change is posted Dr/Cr inventory against Retained Earnings (3100), so the
+   * stock figure and the books move together; no journal entry is posted when
+   * the stock has no cost (value 0).
+   */
+  async setCurrentStock(input: SetCurrentStockInput): Promise<SetCurrentStockResult> {
+    if (input.quantityOnHand < 0) {
+      throw new ValidationError("Quantity on hand cannot be negative.");
+    }
+    const item = await this.items.findById(input.itemId);
+    if (!item || item.company_id !== this.companyId) {
+      throw new ValidationError("Item does not exist.");
+    }
+    const date = input.entryDate?.trim() || new Date().toISOString().slice(0, 10);
+    const note = input.reason?.trim()
+      ? `Stock count - ${item.item_name} (${input.reason.trim()})`
+      : `Stock count - ${item.item_name}`;
+
+    return this.db.transaction(async () => {
+      const before = toQuantity(await this.batches.getAvailableStock(item.id, this.warehouseId));
+      const deltaDecimal = dec(input.quantityOnHand).minus(dec(before));
+      if (deltaDecimal.isZero()) {
+        return {
+          itemId: item.id,
+          itemName: item.item_name,
+          before,
+          after: before,
+          delta: 0,
+          value: 0,
+          journalEntryId: null,
+        };
+      }
+
+      const inventoryAccount = await this.accounts.idFor(
+        INVENTORY_ACCOUNT_BY_TYPE[item.item_type] ?? "1200",
+      );
+      let value = new Decimal(0);
+
+      if (deltaDecimal.isNegative()) {
+        let remaining = deltaDecimal.abs();
+        for (const batch of await this.batches.listAvailableFifo(item.id, this.warehouseId)) {
+          if (remaining.isZero()) break;
+          const available = dec(batch.quantity_in_stock);
+          if (!available.greaterThan(0)) continue;
+          const take = Decimal.min(available, remaining);
+          const unitCost =
+            Number(batch.raw_unit_cost) + Number(batch.packing_unit_cost) > 0
+              ? dec(batch.raw_unit_cost).plus(dec(batch.packing_unit_cost))
+              : dec(batch.purchase_price);
+          await this.batches.adjustQuantity(batch.id, -toQuantity(take));
+          await this.db.run(
+            `INSERT INTO stock_movements
+               (item_id, batch_id, warehouse_id, movement_type, quantity, unit_cost,
+                movement_date, notes, created_by)
+             VALUES (?, ?, ?, 'ADJUSTMENT', ?, ?, ?, ?, ?)`,
+            [
+              item.id,
+              batch.id,
+              this.warehouseId,
+              -toQuantity(take),
+              toStorage(unitCost),
+              date,
+              note,
+              input.createdBy ?? null,
+            ],
+          );
+          value = value.plus(take.times(unitCost));
+          remaining = remaining.minus(take);
+        }
+        if (remaining.greaterThan("0.000001")) {
+          throw new ValidationError(
+            `Cannot remove ${deltaDecimal.abs().toString()} ${item.unit}: ` +
+              `only ${before} is on hand in stock batches.`,
+          );
+        }
+      } else {
+        const unitCost = dec(item.purchase_price);
+        value = deltaDecimal.times(unitCost);
+        const batchNumber = `STK-${item.item_code}-${Date.now()}`;
+        const batchId = await this.batches.insert({
+          item_id: item.id,
+          warehouse_id: this.warehouseId,
+          batch_number: batchNumber,
+          manufacturing_date: date,
+          expiry_date: null,
+          purchase_price: toStorage(unitCost),
+          raw_unit_cost: toStorage(unitCost),
+          packing_unit_cost: 0,
+          quantity_in_stock: toQuantity(deltaDecimal),
+          received_date: date,
+          is_active: 1,
+        });
+        await this.db.run(
+          `INSERT INTO stock_movements
+             (item_id, batch_id, warehouse_id, movement_type, quantity, unit_cost,
+              movement_date, notes, created_by)
+           VALUES (?, ?, ?, 'OPENING', ?, ?, ?, ?, ?)`,
+          [
+            item.id,
+            batchId,
+            this.warehouseId,
+            toQuantity(deltaDecimal),
+            toStorage(unitCost),
+            date,
+            note,
+            input.createdBy ?? null,
+          ],
+        );
+      }
+
+      value = round2(value);
+      let journalEntryId: number | null = null;
+      if (value.greaterThan(0)) {
+        const retained = await this.accounts.idFor(SystemAccountCodes.RETAINED_EARNINGS);
+        const increase = !deltaDecimal.isNegative();
+        journalEntryId = await this.accounting.postJournalEntry({
+          voucherType: "STOCK_ADJUSTMENT",
+          entryDate: date,
+          lines: [
+            {
+              accountId: increase ? inventoryAccount : retained,
+              debit: value,
+              description: note,
+            },
+            {
+              accountId: increase ? retained : inventoryAccount,
+              credit: value,
+              description: note,
+            },
+          ],
+          narration: note,
+          sourceTable: "items",
+          sourceId: item.id,
+          companyId: this.companyId,
+          createdBy: input.createdBy ?? undefined,
+        });
+      }
+
+      return {
+        itemId: item.id,
+        itemName: item.item_name,
+        before,
+        after: toQuantity(input.quantityOnHand),
+        delta: toQuantity(deltaDecimal),
+        value: toStorage(value),
+        journalEntryId,
+      };
     });
   }
 

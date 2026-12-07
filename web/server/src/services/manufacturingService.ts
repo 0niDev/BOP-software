@@ -117,8 +117,6 @@ export interface CompleteProductionInput {
   actualQuantity: number | string;
   wastageQuantity?: number | string;
   outputBatchNumber?: string | null;
-  /** Skip the component stock check and deduction (e.g. stock not entered yet). */
-  ignoreStock?: boolean;
 }
 
 export interface UpdateProductionOrderInput {
@@ -130,7 +128,7 @@ export interface UpdateProductionOrderInput {
   notes?: string | null;
   /** Manual run: name for the newly saved per-unit BOM. */
   bomName?: string | null;
-  /** Manual run: the per-item totals to save into that BOM. */
+  /** The run's own recipe (per output unit). Saved on the order, not the BOM. */
   components?: readonly BomComponentInput[] | null;
 }
 
@@ -155,6 +153,8 @@ export interface CreatePackingOrderInput {
   unpackedQuantity?: number | string | null;
   /** … and the packing-material totals for the run. */
   materials?: readonly BomComponentInput[] | null;
+  /** The run's own recipe (per output unit, unpacked line included). */
+  components?: readonly BomComponentInput[] | null;
 }
 
 export interface UpdatePackingOrderInput {
@@ -170,6 +170,8 @@ export interface UpdatePackingOrderInput {
   unpackedItemId?: number | null;
   unpackedQuantity?: number | string | null;
   materials?: readonly BomComponentInput[] | null;
+  /** The run's own recipe (per output unit, unpacked line included). */
+  components?: readonly BomComponentInput[] | null;
 }
 
 export interface UpdatePackingOrderHeaderInput {
@@ -203,10 +205,16 @@ export interface PackPackingOrderInput {
   units?: number | string | null;
   /** Unpacked bulk consumed now. Defaults to the BOM ratio. */
   unpackedQuantity?: number | string | null;
-  /** Packing materials used now. Defaults to the BOM ratio. */
+  /** Packing materials used now. Defaults to the order's recipe. */
   materials?: readonly { itemId: number; quantity: number | string }[] | null;
   outputBatchNumber?: string | null;
-  ignoreStock?: boolean;
+}
+
+/** One line of a run's own recipe (same per-output-unit scale as a BOM). */
+interface OrderComponent {
+  componentItemId: number;
+  quantityRequired: number;
+  wastagePercent: number;
 }
 
 interface ValidatedComponent {
@@ -452,6 +460,137 @@ export class ManufacturingService {
     return { components: validated, phase: rawName ? "FORMULATION" : "PACKING" };
   }
 
+  /**
+   * Validate a run's own recipe and serialise it for the order. `undefined`
+   * means "leave whatever the order has"; `null` clears it (use the BOM).
+   */
+  private async recipeJson(
+    components: readonly BomComponentInput[] | null | undefined,
+    kind: "production" | "packing",
+  ): Promise<string | null | undefined> {
+    if (components === undefined) return undefined;
+    if (components === null || components.length === 0) return null;
+    return JSON.stringify(await this.validateOrderComponents(components, kind));
+  }
+
+  /**
+   * A run's recipe may skip a material with 0 and may add lines, so it is a
+   * per-order list, not the BOM. Zero quantities are kept (the line stays on
+   * screen) but never consumed.
+   */
+  private async validateOrderComponents(
+    components: readonly BomComponentInput[],
+    kind: "production" | "packing",
+  ): Promise<OrderComponent[]> {
+    const rows: OrderComponent[] = [];
+    const seen = new Set<number>();
+    let unpackedCount = 0;
+    let usedCount = 0;
+    for (const raw of components) {
+      const item = await this.items.requireById(raw.componentItemId);
+      const quantityRequired = dec(raw.quantityRequired);
+      if (quantityRequired.lessThan(0)) {
+        throw new ValidationError(`Quantity for '${item.item_name}' cannot be negative.`);
+      }
+      const wastagePercent = dec(raw.wastagePercent ?? 0);
+      if (wastagePercent.lessThan(0) || wastagePercent.greaterThan(100)) {
+        throw new ValidationError("Wastage percentage must be between 0 and 100.");
+      }
+      if (kind === "production" && item.item_type !== "RAW_MATERIAL") {
+        throw new ValidationError(`'${item.item_name}' is not a raw material.`);
+      }
+      if (
+        kind === "packing" &&
+        item.item_type !== "PACKING_MATERIAL" &&
+        item.item_type !== "FINISHED_GOOD"
+      ) {
+        throw new ValidationError(`'${item.item_name}' is not a packing material or unpacked item.`);
+      }
+      if (item.item_type === "FINISHED_GOOD") unpackedCount += 1;
+      if (seen.has(item.id)) {
+        throw new ValidationError(`'${item.item_name}' appears more than once.`);
+      }
+      seen.add(item.id);
+      if (quantityRequired.greaterThan(0)) usedCount += 1;
+      rows.push({
+        componentItemId: item.id,
+        quantityRequired: toQuantity(quantityRequired),
+        wastagePercent: toStorage(wastagePercent),
+      });
+    }
+    if (usedCount === 0) {
+      throw new ValidationError("At least one material must use a quantity greater than 0.");
+    }
+    if (kind === "packing" && unpackedCount !== 1) {
+      throw new ValidationError("A packing run needs exactly one unpacked material.");
+    }
+    return rows;
+  }
+
+  /** A run's saved recipe, falling back to its BOM for older orders. */
+  private orderComponents(
+    json: string | null | undefined,
+    bomComponents: readonly BomComponentRow[],
+  ): OrderComponent[] {
+    const parsed = this.parseOrderComponents(json);
+    if (parsed) return parsed;
+    return bomComponents.map((component) => ({
+      componentItemId: component.component_item_id,
+      quantityRequired: component.quantity_required,
+      wastagePercent: component.wastage_percent,
+    }));
+  }
+
+  private parseOrderComponents(json: string | null | undefined): OrderComponent[] | null {
+    if (!json) return null;
+    try {
+      const parsed = JSON.parse(json) as unknown;
+      if (!Array.isArray(parsed) || parsed.length === 0) return null;
+      const rows: OrderComponent[] = [];
+      for (const value of parsed) {
+        const row = value as Partial<OrderComponent>;
+        const itemId = Number(row.componentItemId);
+        const quantityRequired = Number(row.quantityRequired);
+        const wastagePercent = Number(row.wastagePercent ?? 0);
+        if (!Number.isInteger(itemId) || itemId <= 0) return null;
+        if (!Number.isFinite(quantityRequired) || quantityRequired < 0) return null;
+        rows.push({
+          componentItemId: itemId,
+          quantityRequired,
+          wastagePercent: Number.isFinite(wastagePercent) ? wastagePercent : 0,
+        });
+      }
+      return rows;
+    } catch {
+      return null; // corrupt row: fall back to the BOM rather than fail the run
+    }
+  }
+
+  /**
+   * Refuse a run that needs more than the warehouse holds. Manufacturing used
+   * to drive batches negative; now the shortfall is reported instead.
+   */
+  private async assertStock(
+    required: ReadonlyArray<{ item: ItemRow; quantity: Decimal }>,
+    warehouseId: number,
+  ): Promise<void> {
+    const shortfalls: string[] = [];
+    for (const entry of required) {
+      if (entry.quantity.lessThanOrEqualTo(0)) continue;
+      const available = dec(await this.batches.getAvailableStock(entry.item.id, warehouseId));
+      if (entry.quantity.lessThanOrEqualTo(available)) continue;
+      const have = available.lessThan(0) ? new Decimal(0) : available;
+      shortfalls.push(
+        `${entry.item.item_name}: need ${entry.quantity.toNumber()} ${entry.item.unit}, ` +
+          `have ${have.toNumber()} ${entry.item.unit}`,
+      );
+    }
+    if (shortfalls.length === 0) return;
+    const shown = shortfalls.slice(0, 5).join("; ");
+    const more = shortfalls.length > 5 ? ` and ${shortfalls.length - 5} more` : "";
+    throw new ValidationError(`Not enough stock for this run — ${shown}${more}.`);
+  }
+
   // --- Production orders -------------------------------------------------
   async listProductionOrders(): Promise<ProductionOrderRow[]> {
     return this.manufacturing.listOrders(this.companyId);
@@ -459,11 +598,20 @@ export class ManufacturingService {
 
   async getProductionOrder(
     id: number,
-  ): Promise<{ order: ProductionOrderRow; consumptions: Record<string, unknown>[] }> {
+  ): Promise<{
+    order: ProductionOrderRow;
+    consumptions: Record<string, unknown>[];
+    components: OrderComponent[];
+  }> {
     const order = await this.manufacturing.findOrderById(id);
     if (!order) throw new NotFoundError(`Production order ${id} not found.`);
     const consumptions = await this.manufacturing.findConsumptions(id);
-    return { order, consumptions };
+    const bomComponents = await this.manufacturing.findBomComponents(order.bom_id);
+    return {
+      order,
+      consumptions,
+      components: this.orderComponents(order.components_json, bomComponents),
+    };
   }
 
   async createProductionOrder(
@@ -505,6 +653,7 @@ export class ManufacturingService {
       throw new ValidationError("This is a packing BOM — create a packing order instead.");
     }
 
+    const componentsJson = await this.recipeJson(input.components, "production");
     const id = await this.manufacturing.insertOrder({
       company_id: companyId,
       warehouse_id: warehouseId,
@@ -516,6 +665,7 @@ export class ManufacturingService {
       notes: input.notes ?? null,
       created_by: input.createdBy ?? null,
       status: "DRAFT",
+      components_json: componentsJson ?? null,
     });
     return { id, orderNumber, bomId: bom.id, finishedItemId: bom.finished_item_id };
   }
@@ -563,18 +713,11 @@ export class ManufacturingService {
       if (bom.phase === "PACKING") {
         throw new ValidationError("This is a packing BOM — create a packing order instead.");
       }
-      // Changing the components on an order saves its own copy of the recipe,
-      // so other orders that use the original BOM keep their formula.
-      if (input.components && input.components.length > 0) {
-        bomId = await this.saveOrderSpecificBom(
-          bom,
-          input.components,
-          order,
-          "production",
-        );
-      }
     }
 
+    // The run's own figures live on the order; the BOM is only changed through
+    // the explicit "Update BOM" action, so no [ORDER-NUM] copies are created.
+    const componentsJson = await this.recipeJson(input.components, "production");
     await this.manufacturing.updateOrder(id, {
       bom_id: bomId,
       planned_quantity: toQuantity(plannedQuantity),
@@ -582,6 +725,7 @@ export class ManufacturingService {
       expiry_date: input.expiryDate ?? null,
       notes: input.notes ?? null,
       updated_at: new Date().toISOString(),
+      ...(componentsJson !== undefined ? { components_json: componentsJson } : {}),
     });
   }
 
@@ -645,35 +789,39 @@ export class ManufacturingService {
     const bomComponents = await this.manufacturing.findBomComponents(bom.id);
     const ratio = actualQuantity.dividedBy(dec(bom.output_quantity));
 
-    const materials: ConsumedMaterial[] = [];
-    let rawCost = new Decimal(0);
-
-    for (const component of bomComponents) {
-      const item = await this.items.requireById(component.component_item_id);
+    // The run uses its own recipe when it has one; 0 means "skip this run".
+    const required: Array<{ item: ItemRow; quantity: Decimal }> = [];
+    for (const component of this.orderComponents(order.components_json, bomComponents)) {
+      if (dec(component.quantityRequired).lessThanOrEqualTo(0)) continue;
+      const item = await this.items.requireById(component.componentItemId);
       // Packing and unpacked materials belong to the packing stage.
       if (item.item_type !== "RAW_MATERIAL") continue;
+      const requiredQty = dec(component.quantityRequired).times(ratio);
+      const wastageQty = requiredQty.times(dec(component.wastagePercent).dividedBy(100));
+      required.push({ item, quantity: requiredQty.plus(wastageQty) });
+    }
+    if (required.length === 0) {
+      throw new ValidationError("This run has no raw materials to produce.");
+    }
+    await this.assertStock(required, order.warehouse_id);
 
-      const requiredQty = dec(component.quantity_required).times(ratio);
-      const wastageQty = requiredQty.times(dec(component.wastage_percent).dividedBy(100));
-      const totalRequired = requiredQty.plus(wastageQty);
-
+    const materials: ConsumedMaterial[] = [];
+    let rawCost = new Decimal(0);
+    for (const entry of required) {
       // Draw the requirement FIFO across the batches it actually came from, so
       // each price layer consumed is costed at its own purchase price.
-      const shares = await this.planConsumption(item, order.warehouse_id, totalRequired);
+      const shares = await this.planConsumption(entry.item, order.warehouse_id, entry.quantity);
       for (const share of shares) {
         rawCost = rawCost.plus(share.cost);
         materials.push({
-          itemId: component.component_item_id,
-          itemType: item.item_type,
+          itemId: entry.item.id,
+          itemType: entry.item.item_type,
           batchId: share.batchId,
           quantity: share.quantity,
           unitCost: share.unitCost,
           cost: share.cost,
         });
       }
-    }
-    if (materials.length === 0) {
-      throw new ValidationError("This BOM has no raw materials to produce.");
     }
 
     const outputBatchNumber = await this.uniqueBatchNumber(
@@ -824,11 +972,20 @@ export class ManufacturingService {
 
   async getPackingOrder(
     id: number,
-  ): Promise<{ order: PackingOrderRow; consumptions: Record<string, unknown>[] }> {
+  ): Promise<{
+    order: PackingOrderRow;
+    consumptions: Record<string, unknown>[];
+    components: OrderComponent[];
+  }> {
     const order = await this.manufacturing.findPackingOrderById(id);
     if (!order) throw new NotFoundError(`Packing order ${id} not found.`);
     const consumptions = await this.manufacturing.findPackingConsumptions(id);
-    return { order, consumptions };
+    const bomComponents = await this.manufacturing.findBomComponents(order.bom_id);
+    return {
+      order,
+      consumptions,
+      components: this.orderComponents(order.components_json, bomComponents),
+    };
   }
 
   async createPackingOrder(
@@ -868,6 +1025,7 @@ export class ManufacturingService {
       throw new ValidationError("Packing needs a packing BOM.");
     }
     const orderNumber = await this.resolvePackingOrderNumber(input.orderNumber, companyId);
+    const componentsJson = await this.recipeJson(input.components, "packing");
     const id = await this.manufacturing.insertPackingOrder({
       company_id: companyId,
       warehouse_id: warehouseId,
@@ -879,6 +1037,7 @@ export class ManufacturingService {
       notes: input.notes ?? null,
       created_by: input.createdBy ?? null,
       status: "DRAFT",
+      components_json: componentsJson ?? null,
     });
     return { id, orderNumber, bomId: bom.id, outputItemId: bom.finished_item_id };
   }
@@ -949,11 +1108,11 @@ export class ManufacturingService {
       const bom = await this.manufacturing.findBomById(bomId);
       if (!bom) throw new ValidationError("BOM does not exist.");
       if (bom.phase !== "PACKING") throw new ValidationError("Packing needs a packing BOM.");
-      if (input.materials && input.materials.length > 0) {
-        bomId = await this.saveOrderSpecificBom(bom, input.materials, order, "packing");
-      }
     }
 
+    // The run's own figures live on the order; the BOM is only changed through
+    // the explicit "Update BOM" action, so no [ORDER-NUM] copies are created.
+    const componentsJson = await this.recipeJson(input.components, "packing");
     await this.manufacturing.updatePackingOrder(id, {
       bom_id: bomId,
       planned_quantity: toQuantity(plannedQuantity),
@@ -961,55 +1120,8 @@ export class ManufacturingService {
       expiry_date: input.expiryDate ?? null,
       notes: input.notes ?? null,
       updated_at: new Date().toISOString(),
+      ...(componentsJson !== undefined ? { components_json: componentsJson } : {}),
     });
-  }
-
-  /**
-   * Save a DRAFT order's edited components as an order-specific copy of its
-   * recipe. The original BOM is untouched, so changing one order never
-   * rewrites the formula another order was built from.
-   */
-  private async saveOrderSpecificBom(
-    original: BomRow,
-    components: readonly BomComponentInput[],
-    order: { order_number: string },
-    label: "production" | "packing",
-  ): Promise<number> {
-    const checked = await this.validateComponents(components);
-    if (original.phase === "PACKING") {
-      const unpacked = checked.components.filter(
-        (component) => component.itemType === "FINISHED_GOOD",
-      ).length;
-      if (checked.phase !== "PACKING" || unpacked !== 1) {
-        throw new ValidationError(
-          "A packing order's recipe needs one unpacked material and its packing materials.",
-        );
-      }
-    } else if (checked.phase !== "FORMULATION") {
-      throw new ValidationError("A production order's recipe needs raw materials.");
-    }
-
-    const bomName = `${original.bom_name} [${order.order_number}]`;
-    const notes = `Order-specific recipe for ${label} order ${order.order_number}`;
-    const existing = await this.manufacturing.findBomByName(bomName, this.companyId);
-    if (existing) {
-      await this.updateBom(existing.id, {
-        finishedItemId: original.finished_item_id,
-        outputQuantity: original.output_quantity,
-        components,
-        bomName,
-        notes,
-      });
-      return existing.id;
-    }
-    const created = await this.createBom({
-      finishedItemId: original.finished_item_id,
-      outputQuantity: original.output_quantity,
-      components,
-      bomName,
-      notes,
-    });
-    return created.id;
   }
 
   /**
@@ -1137,11 +1249,13 @@ export class ManufacturingService {
 
     let unpacked: { itemId: number; quantity: Decimal } | null = null;
     const bomMaterials: Array<{ itemId: number; quantity: Decimal }> = [];
-    for (const component of bomComponents) {
-      const item = await this.items.requireById(component.component_item_id);
-      const required = dec(component.quantity_required)
+    // The run uses its own recipe when it has one; 0 means "skip this run".
+    for (const component of this.orderComponents(order.components_json, bomComponents)) {
+      if (dec(component.quantityRequired).lessThanOrEqualTo(0)) continue;
+      const item = await this.items.requireById(component.componentItemId);
+      const required = dec(component.quantityRequired)
         .times(ratio)
-        .times(dec(component.wastage_percent).dividedBy(100).plus(1));
+        .times(dec(component.wastagePercent).dividedBy(100).plus(1));
       if (item.item_type === "FINISHED_GOOD") {
         unpacked = { itemId: item.id, quantity: required };
       } else if (item.item_type === "PACKING_MATERIAL") {
@@ -1178,6 +1292,16 @@ export class ManufacturingService {
       { itemId: unpacked.itemId, quantity: unpackedQuantity },
       ...requested,
     ];
+    const required: Array<{ item: ItemRow; quantity: Decimal }> = [];
+    for (const entry of toConsume) {
+      const item = await this.items.requireById(entry.itemId);
+      // The same item can appear twice (bulk + a material): combine before checking.
+      const existing = required.find((row) => row.item.id === item.id);
+      if (existing) existing.quantity = existing.quantity.plus(entry.quantity);
+      else required.push({ item, quantity: entry.quantity });
+    }
+    await this.assertStock(required, order.warehouse_id);
+
     for (const entry of toConsume) {
       const item = await this.items.requireById(entry.itemId);
       // Same FIFO split as production: bulk and packing materials are drawn
@@ -1598,10 +1722,8 @@ export class ManufacturingService {
    * batch's own price. Bought 100 at 5 and 50 at 7: consumption at 5 until that
    * layer is empty, then 7, exactly like a sale's COGS.
    *
-   * Stock is allowed to go negative: a component that is not in the store still
-   * left it, and the ledger has to say so. Any shortfall rides on the last
-   * available batch (or a NEG- placeholder when the item has no batch at all),
-   * so the inventory account and the stock ledger never drift apart.
+   * `assertStock` has already proved the quantity is on hand, so a missing
+   * batch here means the stock moved between the check and this call.
    */
   private async planConsumption(
     item: ItemRow,
@@ -1609,13 +1731,10 @@ export class ManufacturingService {
     needed: Decimal,
   ): Promise<ConsumptionShare[]> {
     const batches = await this.batches.listAvailableFifo(item.id, warehouseId);
-
     if (batches.length === 0) {
-      const batch = await this.negativeBatch(item, warehouseId);
-      const unitCost = this.batchUnitCost(item, batch);
-      return [
-        { batchId: batch.id, quantity: needed, unitCost, cost: round2(needed.times(unitCost)) },
-      ];
+      throw new ValidationError(
+        `'${item.item_name}' has no stock in this warehouse — refresh and try again.`,
+      );
     }
 
     const shares: ConsumptionShare[] = [];
@@ -1635,21 +1754,6 @@ export class ManufacturingService {
       remaining = remaining.minus(take);
     }
     return shares;
-  }
-
-  /** Reuse an existing batch or create a NEG- placeholder so consumption can drive negative. */
-  private async negativeBatch(item: ItemRow, warehouseId: number): Promise<StockBatchRow> {
-    const any = await this.batches.findByItemAndWarehouseAny(item.id, warehouseId);
-    if (any) return any;
-    const id = await this.batches.insert({
-      item_id: item.id,
-      warehouse_id: warehouseId,
-      batch_number: `NEG-${item.id}-${Date.now().toString()}`,
-      purchase_price: toStorage(item.purchase_price),
-      quantity_in_stock: 0,
-      is_active: 1,
-    });
-    return (await this.batches.findById(id))!;
   }
 
   /** Best available unit cost for a batch, falling back to the item price. */

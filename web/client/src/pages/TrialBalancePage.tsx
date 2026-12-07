@@ -952,7 +952,7 @@ export default function TrialBalancePage({ section = "reports" }: { section?: Re
       setExpenseReport(await api.expenseReport(expenseFrom || undefined, expenseTo || undefined));
       setExpenseLoaded(true);
     } catch (err) {
-      setError(errorMessage(err, "Failed to load the expense report."));
+      setError(errorMessage(err, "Failed to load the cash flow report."));
     } finally {
       setExpenseBusy(false);
     }
@@ -1910,7 +1910,7 @@ export default function TrialBalancePage({ section = "reports" }: { section?: Re
 
       {showExpenseReport && (
       <div className="card" id="report-expenses">
-        <h2>Expenses{expenseReport ? ` (${expenseReport.count})` : ""}</h2>
+        <h2>Cash Flow</h2>
         <div className="row" style={{ flexWrap: "wrap" }}>
           <div>
             <label>From</label>
@@ -1929,7 +1929,7 @@ export default function TrialBalancePage({ section = "reports" }: { section?: Re
                 setExpenseFormat(format);
                 localStorage.setItem(EXPENSE_FORMAT_KEY, format);
               }}
-              ariaLabel="Expense report format"
+              ariaLabel="Cash flow report format"
               options={[
                 { value: "chart", label: "Monthly chart" },
                 { value: "list", label: "Simple list" },
@@ -1944,7 +1944,7 @@ export default function TrialBalancePage({ section = "reports" }: { section?: Re
               void exportXlsx(
                 "expenses",
                 () => api.expenseReportXlsx(expenseFrom || undefined, expenseTo || undefined),
-                `expenses_${periodTag(expenseFrom, expenseTo)}.xlsx`,
+                `cash-flow_${periodTag(expenseFrom, expenseTo)}.xlsx`,
               )
             }
             disabled={xlsxBusy !== null}
@@ -1957,10 +1957,11 @@ export default function TrialBalancePage({ section = "reports" }: { section?: Re
           trial balance, spread across the months of the report year (
           {expenseReport ? expenseReport.year : new Date().getFullYear()}). Headings are
           indented and carry the subtotal of the accounts beneath them. Note 21's materials
-          print as consumed by the production and packing orders. Payments to suppliers and
-          customers are listed separately and are not added to the expense total. Leave the
-          dates empty for all posted entries. Format switches between the monthly chart
-          (January–December columns and a total) and the plain code / level / amount list.
+          print as consumed by the production and packing orders. Below the total, money out
+          of cash and bank is split three ways — journal vouchers (JV), expense vouchers (EV)
+          and invoice payments — each with its vouchers listed. Leave the dates empty for all
+          posted entries. Format switches between the monthly chart (January–December columns
+          and a total) and the plain code / level / amount list.
         </p>
         {expenseLoaded && expenseReport && expenseFormat === "list" && (
           <table>
@@ -2040,63 +2041,52 @@ export default function TrialBalancePage({ section = "reports" }: { section?: Re
           </table>
         )}
 
-        {expenseLoaded && expenseReport && expenseReport.partyPayments.length > 0 && (
-          <>
-            <h3 style={{ marginTop: 20 }}>
-              Paid to parties — {money(expenseReport.partyPaymentsTotal)}
-            </h3>
-            <table>
-              <thead>
-                <tr>
-                  <th>Party</th>
-                  <th>Type</th>
-                  <th>Vouchers</th>
-                  <th className="num">Amount</th>
-                </tr>
-              </thead>
-              <tbody>
-                {expenseReport.partyPayments.map((payment) => (
-                  <tr key={payment.partyId ?? "unassigned"}>
-                    <td>{payment.name}</td>
-                    <td>{payment.partyType ?? "—"}</td>
-                    <td style={{ fontSize: 12 }}>{payment.vouchers.join(", ")}</td>
-                    <td className="num">{money(payment.amount)}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </>
-        )}
-
         {expenseLoaded && expenseReport && (
           <>
-            <h3 style={{ marginTop: 20 }}>Cash &amp; bank reconciliation</h3>
-            <table>
-              <thead>
-                <tr>
-                  <th>Source</th>
-                  <th className="num">Money out</th>
-                </tr>
-              </thead>
-              <tbody>
-                {expenseReport.reconciliation.lines.map((line) => (
-                  <tr key={line.source}>
-                    <td>{line.label}</td>
-                    <td className="num">{money(line.amount)}</td>
-                  </tr>
-                ))}
-                <tr className="total">
-                  <td>Total money out (cash {money(expenseReport.reconciliation.cashOut)}, bank{" "}
-                    {money(expenseReport.reconciliation.bankOut)})</td>
-                  <td className="num">{money(expenseReport.reconciliation.outTotal)}</td>
-                </tr>
-                <tr>
-                  <td colSpan={2} style={{ opacity: 0.7, fontSize: 12 }}>
-                    Money in over the same accounts: {money(expenseReport.reconciliation.inTotal)}.
-                  </td>
-                </tr>
-              </tbody>
-            </table>
+            {expenseReport.cashFlow.sections.map((section) => (
+              <div key={section.key}>
+                <h3 style={{ marginTop: 20 }}>
+                  {section.label} — {money(section.total)}
+                </h3>
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Voucher</th>
+                      <th>Date</th>
+                      <th>Description</th>
+                      <th>Party</th>
+                      <th className="num">Amount</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {section.vouchers.length === 0 && (
+                      <tr>
+                        <td colSpan={5} style={{ opacity: 0.7 }}>
+                          No payouts in this period.
+                        </td>
+                      </tr>
+                    )}
+                    {section.vouchers.map((voucher, index) => (
+                      <tr key={`${section.key}-${voucher.voucherNumber}-${index}`}>
+                        <td>{voucher.voucherNumber}</td>
+                        <td>{formatDate(voucher.date)}</td>
+                        <td>{voucher.description || "—"}</td>
+                        <td>{voucher.party ?? "—"}</td>
+                        <td className="num">{money(voucher.amount)}</td>
+                      </tr>
+                    ))}
+                    <tr className="total">
+                      <td colSpan={4}>Total {section.label}</td>
+                      <td className="num">{money(section.total)}</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            ))}
+            <p style={{ opacity: 0.7, fontSize: 12, marginTop: 12 }}>
+              Total money out of cash and bank — {money(expenseReport.cashFlow.outTotal)}. Money
+              in over the same accounts — {money(expenseReport.cashFlow.inTotal)}.
+            </p>
           </>
         )}
       </div>

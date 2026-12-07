@@ -1174,10 +1174,11 @@ export class ReportXlsx {
   }
 
   /**
-   * Expenses for a period: one line per expense account, at the same figures
+   * Cash Flow for a period: one line per expense account, at the same figures
    * and display codes the trial balance's Expenses section prints, spread over
    * the twelve months of the report year (the printed monthly expense chart),
-   * then the totals. The on-screen Expense Report renders the same call.
+   * then the totals, then money out split into JVs, EVs and invoice payments.
+   * The on-screen Cash Flow report renders the same call.
    */
   async expenseReport(options: DateRangeOptions): Promise<XlsxFile> {
     const report = await this.reports.expenseReport(
@@ -1185,7 +1186,7 @@ export class ReportXlsx {
       options.to ?? undefined,
     );
     const data: SheetData = [
-      ...heading(`Expenses (${report.count})`, periodLabel(options.from, options.to)),
+      ...heading(`Cash Flow (${report.count})`, periodLabel(options.from, options.to)),
       [
         text("(ID) Account Name", HEADER),
         ...report.months.map((month) => text(month, HEADER)),
@@ -1206,41 +1207,53 @@ export class ReportXlsx {
         ...report.monthTotals.map((value) => (value === 0 ? null : money(value, TOTAL))),
         money(report.total, TOTAL),
       ],
-      [],
-      [text(`Paid to parties — ${moneyText(report.partyPaymentsTotal)}`, HEADER), "", "", ""],
-      [
-        text("Party", HEADER),
-        text("Type", HEADER),
-        text("Vouchers", HEADER),
-        text("Amount", HEADER),
-      ],
     );
-    for (const payment of report.partyPayments) {
+    for (const section of report.cashFlow.sections) {
+      data.push(
+        [],
+        [text(`${section.label} — ${moneyText(section.total)}`, HEADER), "", "", "", ""],
+        [
+          text("Voucher", HEADER),
+          text("Date", HEADER),
+          text("Description", HEADER),
+          text("Party", HEADER),
+          text("Amount", HEADER),
+        ],
+      );
+      for (const voucher of section.vouchers) {
+        data.push([
+          text(voucher.voucherNumber),
+          text(voucher.date),
+          text(voucher.description),
+          text(voucher.party ?? ""),
+          money(voucher.amount),
+        ]);
+      }
       data.push([
-        text(payment.name),
-        text(payment.partyType ?? ""),
-        text(payment.vouchers.join(", ")),
-        money(payment.amount),
+        text(`Total ${section.label}`, TOTAL),
+        "",
+        "",
+        "",
+        money(section.total, TOTAL),
       ]);
     }
     data.push(
       [],
-      [text("Cash & bank reconciliation", HEADER), "", "", ""],
-      [text("Source", HEADER), "", "", text("Money out", HEADER)],
-    );
-    for (const line of report.reconciliation.lines) {
-      data.push([text(line.label), "", "", money(line.amount)]);
-    }
-    data.push(
-      [text("Total money out", TOTAL), "", "", money(report.reconciliation.outTotal, TOTAL)],
-      [text("Money in over the same accounts"), "", "", money(report.reconciliation.inTotal)],
+      [
+        text("Total money out of cash and bank", TOTAL),
+        "",
+        "",
+        "",
+        money(report.cashFlow.outTotal, TOTAL),
+      ],
+      [text("Money in over the same accounts"), "", "", "", money(report.cashFlow.inTotal)],
     );
     return {
-      fileName: `expenses_${periodSlug(options.from, options.to)}.xlsx`,
+      fileName: `cash-flow_${periodSlug(options.from, options.to)}.xlsx`,
       buffer: await this.write([
         {
           data,
-          sheet: "Expenses",
+          sheet: "Cash Flow",
           columns: [
             { width: 44 },
             ...report.months.map(() => ({ width: 14 })),
