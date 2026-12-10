@@ -1738,13 +1738,14 @@ export class ManufacturingService {
     }
 
     const shares: ConsumptionShare[] = [];
+    const invoiceCosts = new Map<number, Decimal>();
     let remaining = needed;
     for (let i = 0; i < batches.length; i++) {
       if (remaining.lessThanOrEqualTo(0)) break;
       const batch = batches[i]!;
       const isLast = i === batches.length - 1;
       const take = isLast ? remaining : Decimal.min(dec(batch.quantity_in_stock), remaining);
-      const unitCost = this.batchUnitCost(item, batch);
+      const unitCost = await this.batchUnitCost(item, batch, invoiceCosts);
       shares.push({
         batchId: batch.id,
         quantity: take,
@@ -1756,12 +1757,27 @@ export class ManufacturingService {
     return shares;
   }
 
-  /** Best available unit cost for a batch, falling back to the item price. */
-  private batchUnitCost(item: ItemRow, batch: StockBatchRow): Decimal {
+  /**
+   * Best available unit cost for a batch: what the batch was received at, then
+   * the item's own price, then what it last cost on a confirmed purchase
+   * invoice — an opening batch added at 0 still costs what it was bought for.
+   */
+  private async batchUnitCost(
+    item: ItemRow,
+    batch: StockBatchRow,
+    invoiceCosts: Map<number, Decimal>,
+  ): Promise<Decimal> {
     const composed = dec(batch.raw_unit_cost).plus(dec(batch.packing_unit_cost));
     if (composed.greaterThan(0)) return composed;
     if (dec(batch.purchase_price).greaterThan(0)) return dec(batch.purchase_price);
-    return dec(item.purchase_price);
+    if (dec(item.purchase_price).greaterThan(0)) return dec(item.purchase_price);
+    let bought = invoiceCosts.get(item.id);
+    if (bought === undefined) {
+      const cost = await this.items.lastPurchaseCost(item.id, this.companyId);
+      bought = cost === null ? new Decimal(0) : dec(cost);
+      invoiceCosts.set(item.id, bought);
+    }
+    return bought;
   }
 
   /** Dr the output inventory account, Cr each consumed item's inventory account. */

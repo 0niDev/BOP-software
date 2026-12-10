@@ -391,12 +391,17 @@ export class ItemService {
    */
   async addOpeningStock(input: AddOpeningStockInput): Promise<OpeningStockResult> {
     const quantity = input.quantity;
-    const unitCost = input.unitCost ?? 0;
     if (quantity <= 0) throw new ValidationError("Quantity must be greater than 0.");
-    if (unitCost < 0) throw new ValidationError("Unit cost cannot be negative.");
+    if (input.unitCost !== undefined && input.unitCost < 0) {
+      throw new ValidationError("Unit cost cannot be negative.");
+    }
 
     const item = await this.items.findById(input.itemId);
     if (!item) throw new ValidationError("Item does not exist.");
+    // No cost typed: an item that was bought still knows what it cost, so the
+    // opening batch is not created at zero and silently costing nothing.
+    const unitCost =
+      input.unitCost ?? (await this.items.lastPurchaseCost(item.id, this.companyId)) ?? 0;
 
     const warehouseId = input.warehouseId ?? this.warehouseId;
     const totalValue = quantity * unitCost;

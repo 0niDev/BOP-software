@@ -46,6 +46,29 @@ describe("ItemService.setPrices", () => {
 });
 
 describe("ItemService.list unpriced", () => {
+  it("prices opening stock from the last confirmed purchase when no cost is given", async () => {
+    const item = await items.create({ itemName: "Bought Before", itemType: "RAW_MATERIAL" });
+    const invoiceId = await insertRow(ctx.db, "purchase_invoices", {
+      company_id: 1,
+      warehouse_id: 1,
+      invoice_number: "PI-BOUGHT",
+      supplier_id: ctx.ids.supplierId,
+      invoice_date: "2026-09-01",
+      payment_type: "CASH",
+      status: "CONFIRMED",
+    });
+    await insertRow(ctx.db, "purchase_invoice_items", {
+      invoice_id: invoiceId,
+      item_id: item.id,
+      quantity: 5,
+      unit_cost: 42,
+      line_total: 210,
+    });
+
+    const result = await items.addOpeningStock({ itemId: item.id, quantity: 10 });
+    expect(result.unitCost).toBe(42);
+    expect(result.totalValue).toBe(420);
+  });
   it("lists only raw/packing items with no cost that are used (BOM or opening)", async () => {
     const rawUsed = await items.create({ itemName: "Raw Used", itemType: "RAW_MATERIAL" });
     const rawUnused = await items.create({ itemName: "Raw Unused", itemType: "RAW_MATERIAL" });

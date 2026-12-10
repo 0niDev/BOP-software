@@ -243,6 +243,17 @@ test("an amount typed in g/ml or kg/lit converts into the item's stock unit", as
   expect(amountToStockUnit(10, "TABLET", "UNIT").bulk).toBe(10);
 });
 
+test("a stock quantity converts back to the amount typed in its pair", async () => {
+  const { amountToStockUnit, stockUnitToAmount } = await import("../src/lib/units");
+  // 0.5 kg of a KG item is "500" in g/ml, and round-trips both ways.
+  expect(stockUnitToAmount(0.5, "KG", "G_ML")).toBe(500);
+  expect(stockUnitToAmount(2000, "G", "KG_LIT")).toBe(2);
+  expect(stockUnitToAmount(10, "TABLET", "UNIT")).toBe(10);
+  expect(amountToStockUnit(stockUnitToAmount(0.5, "KG", "G_ML"), "KG", "G_ML").bulk).toBe(0.5);
+  // An unknown item unit has no scale to convert against.
+  expect(stockUnitToAmount(5, "BOX", "G_ML")).toBe(0);
+});
+
 test("a production amount must be positive and match the item's dimension", async () => {
   const { amountToStockUnit, hasKnownUnit } = await import("../src/lib/units");
   expect(amountToStockUnit(0, "KG", "KG_LIT").error).toBeTruthy();

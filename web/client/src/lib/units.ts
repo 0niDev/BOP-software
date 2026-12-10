@@ -110,3 +110,15 @@ export function amountToStockUnit(
   if (!(amount > 0)) return { bulk: 0, error: "Quantity must be greater than 0." };
   return { bulk: (amount * factor) / item.toBase };
 }
+
+/** The amount to type in a g/ml or kg/lit pair for a stock quantity. */
+export function stockUnitToAmount(
+  stockAmount: number,
+  itemUnit: string,
+  packUnit: string,
+): number {
+  const item = MEASURES[itemUnit];
+  const factor = PACK_FACTORS[packUnit as PackUnit];
+  if (!item || !factor) return 0;
+  return (stockAmount * item.toBase) / factor;
+}

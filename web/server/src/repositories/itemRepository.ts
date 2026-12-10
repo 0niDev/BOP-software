@@ -155,6 +155,24 @@ export class ItemRepository {
     );
   }
 
+  /**
+   * What the item last cost on a confirmed purchase invoice, or null when it
+   * was never bought. Last rung of the costing fallback for opening stock that
+   * was added without a price.
+   */
+  async lastPurchaseCost(itemId: number, companyId = 1): Promise<number | null> {
+    const row = await this.db.get<{ unit_cost: number }>(
+      `SELECT pii.unit_cost
+         FROM purchase_invoice_items pii
+         JOIN purchase_invoices pi ON pi.id = pii.invoice_id
+        WHERE pii.item_id = ? AND pi.company_id = ? AND pi.status = 'CONFIRMED'
+        ORDER BY date(pi.invoice_date) DESC, pii.id DESC
+        LIMIT 1`,
+      [itemId, companyId],
+    );
+    return row ? Number(row.unit_cost) : null;
+  }
+
   async update(id: number, data: InsertData): Promise<void> {    const cols = Object.keys(data);
     if (cols.length === 0) return;
     await this.db.run(

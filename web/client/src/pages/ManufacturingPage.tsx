@@ -24,6 +24,7 @@ import {
   packsToBulk,
   PACK_UNITS,
   PACK_UNIT_LABELS,
+  stockUnitToAmount,
   type PackUnit,
   type PacksBulkResult,
 } from "../lib/units";
@@ -1115,7 +1116,7 @@ export default function ManufacturingPage() {
             <tr>
               <th>Raw material</th>
               <th className="num">Uses this run</th>
-              {showBom && <th className="num">BOM / unit</th>}
+              {showBom && <th className="num">Per unit</th>}
               <th className="num">In stock</th>
               <th className="num">After</th>
               {showBom && <th>Update BOM</th>}
@@ -1130,8 +1131,8 @@ export default function ManufacturingPage() {
               const onHand = items.find((item) => item.id === line.itemId)?.current_stock ?? 0;
               const after = onHand - used;
               const changed = bomLineChanged(line, outputQuantity);
-              const saved = (bomComponents[productionBomId] ?? []).find(
-                (component) => component.component_item_id === line.itemId,
+              const perUnit = Number(
+                toPerUnit(stock.bulk, productionQuantity, outputQuantity).toFixed(6),
               );
               return (
                 <tr key={line.key}>
@@ -1186,15 +1187,29 @@ export default function ManufacturingPage() {
                   </td>
                   {showBom && (
                     <td className="num">
-                      {saved ? (
-                        <span className="badge">
-                          {formatMeasure(saved.quantity_required, unit)}
-                        </span>
-                      ) : (
-                        <span className="sub" style={{ fontSize: 12 }}>
-                          new
-                        </span>
-                      )}
+                      <NumberInput
+                        min="0"
+                        step="0.001"
+                        aria-label={`Per unit (${unit})`}
+                        value={perUnit}
+                        onChange={(e) => {
+                          const runBulk = toRunTotal(
+                            Number(e.target.value),
+                            productionQuantity,
+                            outputQuantity,
+                          );
+                          updateProductionLine(line.key, {
+                            quantityRequired: hasKnownUnit(unit)
+                              ? stockUnitToAmount(
+                                  runBulk,
+                                  unit,
+                                  line.quantityUnit ?? defaultPackUnit(unit),
+                                )
+                              : runBulk,
+                          });
+                        }}
+                        style={{ width: 110 }}
+                      />
                     </td>
                   )}
                   <td className="num">

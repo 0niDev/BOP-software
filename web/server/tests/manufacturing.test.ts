@@ -405,6 +405,63 @@ describe("ManufacturingService — production", () => {
     expect(lines.find((l) => l.account_code === "1200")?.credit).toBe(2_300);
   });
 
+  it("costs an unpriced opening batch at what the item last cost on an invoice", async () => {
+    // Opening stock with no price anywhere: only the purchase history knows.
+    const itemId = await insertRow(ctx.db, "items", {
+      company_id: 1,
+      item_code: "RM-OPEN",
+      item_name: "Opening Only",
+      unit: "KG",
+      item_type: "RAW_MATERIAL",
+      purchase_price: 0,
+      selling_price: 0,
+      is_active: 1,
+    });
+    await insertRow(ctx.db, "stock_batches", {
+      item_id: itemId,
+      warehouse_id: 1,
+      batch_number: "OPEN-RM-OPEN",
+      purchase_price: 0,
+      raw_unit_cost: 0,
+      packing_unit_cost: 0,
+      quantity_in_stock: 10,
+      is_active: 1,
+    });
+    const invoiceId = await insertRow(ctx.db, "purchase_invoices", {
+      company_id: 1,
+      warehouse_id: 1,
+      invoice_number: "PI-OPEN",
+      supplier_id: ctx.ids.supplierId,
+      invoice_date: "2026-09-01",
+      payment_type: "CASH",
+      status: "CONFIRMED",
+    });
+    await insertRow(ctx.db, "purchase_invoice_items", {
+      invoice_id: invoiceId,
+      item_id: itemId,
+      quantity: 5,
+      unit_cost: 42,
+      line_total: 210,
+    });
+
+    const bom = await mfg.createBom({
+      bomName: "Opening cost",
+      outputQuantity: 1,
+      components: [{ componentItemId: itemId, quantityRequired: 2 }],
+    });
+    const order = await mfg.createProductionOrder({
+      bomId: bom.id,
+      plannedQuantity: 1,
+      manufacturingDate: DATE,
+    });
+    await mfg.startProduction(order.id);
+    const produced = await mfg.produceProduction(order.id, { actualQuantity: 1 });
+
+    expect(produced.productionCost).toBe(84);
+    const { consumptions } = await mfg.getProductionOrder(order.id);
+    expect(consumptions.map((row) => row.unit_cost)).toEqual([42]);
+  });
+
   it("uses the last unit of stock and leaves the batch at zero", async () => {
     const bom = await mfg.createBom({
       bomName: "Use it all",
