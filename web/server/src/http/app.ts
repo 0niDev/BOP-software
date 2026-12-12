@@ -28,6 +28,7 @@ import { AuthService } from "../services/authService.js";
 import { DashboardService } from "../services/dashboardService.js";
 import { ItemService } from "../services/itemService.js";
 import { PartyService } from "../services/partyService.js";
+import { BankerPaymentService } from "../services/bankerPaymentService.js";
 import { BankingService } from "../services/bankingService.js";
 import { ExpenseService } from "../services/expenseService.js";
 import { ManufacturingService } from "../services/manufacturingService.js";
@@ -49,6 +50,7 @@ import { UserService } from "../services/userService.js";
 interface Session {
   userId: number;
   username: string;
+  roleName: string | null;
   expiresAt: number;
 }
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
@@ -134,6 +136,7 @@ export function createApp(
   const manufacturing = new ManufacturingService(db, companyId);
   const expenses = new ExpenseService(db, companyId);
   const banking = new BankingService(db, companyId);
+  const bankerPayments = new BankerPaymentService(db, companyId);
   const returns = new ReturnsService(db, companyId);
   const accounting = new AccountingService(db, companyId);
   const reports = new ReportService(db, companyId);
@@ -214,6 +217,7 @@ export function createApp(
     sessions.set(token, {
       userId: user.id,
       username: user.username,
+      roleName: user.roleName,
       expiresAt: Date.now() + SESSION_TTL_MS,
     });
     res.json({ token, user });
@@ -228,6 +232,17 @@ export function createApp(
       if (token) sessions.delete(token);
       next(new UnauthorizedError("Missing or expired session."));
       return;
+    }
+    // The Banker role only records its own display-only payments.
+    if (session.roleName === "Banker") {
+      const allowed =
+        req.path === "/api/banker-payments" ||
+        req.path.startsWith("/api/banker-payments/") ||
+        req.path === "/api/auth/change-password";
+      if (!allowed) {
+        next(new AppError("This role can only access Banker Payments.", "FORBIDDEN", 403));
+        return;
+      }
     }
     (req as Request & { user?: Session }).user = session;
     next();
@@ -927,6 +942,33 @@ export function createApp(
 
   app.delete("/api/purchase-invoices/:id", requireAuth, async (req, res) => {
     await purchases.deletePurchaseInvoice(Number(req.params.id));
+    res.json({ ok: true });
+  });
+
+  // --- banker (display-only payments; never touches the ledger) -----------
+  app.get("/api/banker-payments", requireAuth, async (_req, res) => {
+    res.json(await bankerPayments.list());
+  });
+
+  app.post("/api/banker-payments", requireAuth, async (req, res) => {
+    const body = parseBody(
+      z.object({
+        direction: z.enum(["RECEIVED", "DONE"]),
+        date: isoDateSchema,
+        counterparty: z.string().min(1),
+        amount: z.coerce.number().positive(),
+        notes: z.string().nullish(),
+      }),
+      req.body,
+    );
+    const user = (req as Request & { user?: Session }).user;
+    res
+      .status(201)
+      .json(await bankerPayments.create({ ...body, createdBy: user?.userId ?? null }));
+  });
+
+  app.delete("/api/banker-payments/:id", requireAuth, async (req, res) => {
+    await bankerPayments.delete(Number(req.params.id));
     res.json({ ok: true });
   });
 

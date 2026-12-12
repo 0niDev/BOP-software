@@ -133,6 +133,7 @@ describe("UserService", { timeout: 30_000 }, () => {
     expect(names).toContain("Admin");
     expect(names).toContain("Accountant");
     expect(names).toContain("Production Manager");
+    expect(names).toContain("Banker");
     expect(new Set(names).size).toBe(names.length);
   });
 });

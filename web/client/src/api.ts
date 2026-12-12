@@ -8,6 +8,8 @@ import type {
   BalanceSheet,
   BankAccount,
   BankTransaction,
+  BankerPayment,
+  BankerPaymentDirection,
   Bom,
   BomComponent,
   Cheque,
@@ -492,6 +494,20 @@ export const api = {
     }),
   deletePurchaseInvoice: (id: number) =>
     request<{ ok: boolean }>(`/api/purchase-invoices/${id}`, { method: "DELETE" }),
+  bankerPayments: () => request<BankerPayment[]>("/api/banker-payments"),
+  createBankerPayment: (body: {
+    direction: BankerPaymentDirection;
+    date: string;
+    counterparty: string;
+    amount: number;
+    notes?: string | null;
+  }) =>
+    request<BankerPayment>("/api/banker-payments", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  deleteBankerPayment: (id: number) =>
+    request<{ ok: boolean }>(`/api/banker-payments/${id}`, { method: "DELETE" }),
   payments: () => request<Payment[]>("/api/payments"),
   receipts: () => request<Receipt[]>("/api/receipts"),
   paySupplier: (body: {

@@ -5,6 +5,7 @@ import { PageVisibleProvider } from "./lib/pageVisibility";
 import AccountsPage from "./pages/AccountsPage";
 import AssetsPage from "./pages/AssetsPage";
 import BalanceReportPage from "./pages/BalanceReportPage";
+import BankerPaymentsPage from "./pages/BankerPaymentsPage";
 import BankingPage from "./pages/BankingPage";
 import DashboardPage from "./pages/DashboardPage";
 import DeletedRecordsPage from "./pages/DeletedRecordsPage";
@@ -70,6 +71,7 @@ export type Page =
   | "materials-consumption"
   | "expenses"
   | "banking"
+  | "banker-payments"
   | "returns"
   | "assets"
   | "accounts"
@@ -84,17 +86,30 @@ function isReportPage(page: Page): page is ReportPage {
   return page === "reports" || page === "listing" || page.startsWith("report-");
 }
 
+/** The Banker role is confined to its own display-only payments module. */
+const BANKER_PAGES: readonly Page[] = ["banker-payments"];
+
 export default function App() {
   const [user, setUser] = useState<User | null>(loadUser);
-  const [page, setPage] = useState<Page>("dashboard");
+  const isBanker = user?.roleName === "Banker";
+  const restrictedTo = isBanker ? BANKER_PAGES : undefined;
+  const homePage: Page = isBanker ? "banker-payments" : "dashboard";
+  const [page, setPage] = useState<Page>(homePage);
   // Visited pages stay mounted (hidden) so in-progress forms survive tab switches.
-  const [visited, setVisited] = useState<Page[]>(["dashboard"]);
-  const mountedPages = visited.includes(page) ? visited : [...visited, page];
+  const [visited, setVisited] = useState<Page[]>([homePage]);
+  const mountedPages = (visited.includes(page) ? visited : [...visited, page]).filter(
+    (mounted) => !restrictedTo || restrictedTo.includes(mounted),
+  );
 
   // Remember every page that has been opened so it can keep its state while hidden.
   useEffect(() => {
     setVisited((current) => (current.includes(page) ? current : [...current, page]));
   }, [page]);
+
+  // A restricted user always lands back on their only module.
+  useEffect(() => {
+    if (isBanker && page !== "banker-payments") setPage("banker-payments");
+  }, [isBanker, page]);
 
   // Apply the stored appearance theme for the signed-in session.
   useEffect(() => {
@@ -135,6 +150,9 @@ export default function App() {
           setToken(token);
           localStorage.setItem(USER_KEY, JSON.stringify(loggedIn));
           setUser(loggedIn);
+          const home: Page = loggedIn.roleName === "Banker" ? "banker-payments" : "dashboard";
+          setVisited([home]);
+          setPage(home);
         }}
       />
     );
@@ -144,6 +162,7 @@ export default function App() {
     <Layout
       user={user}
       page={page}
+      restrictedTo={restrictedTo}
       onNavigate={setPage}
       onLogout={() => {
         setToken(null);
@@ -194,6 +213,7 @@ function renderPage(target: Page, onNavigate: (page: Page) => void) {
     case "materials-consumption": return <MaterialsConsumptionPage />;
     case "expenses": return <ExpensesPage />;
     case "banking": return <BankingPage />;
+    case "banker-payments": return <BankerPaymentsPage />;
     case "returns": return <ReturnsPage />;
     case "assets": return <AssetsPage />;
     case "accounts": return <AccountsPage />;

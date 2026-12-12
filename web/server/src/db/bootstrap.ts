@@ -14,6 +14,7 @@ const DEFAULT_ROLES: ReadonlyArray<readonly [string, string]> = [
   ["Manager", "Management oversight and reporting"],
   ["Storekeeper", "Inventory and warehouse operations"],
   ["Production Manager", "Manufacturing and production operations"],
+  ["Banker", "Payments received and made (display only)"],
 ];
 
 /** code, name, type, subtype */

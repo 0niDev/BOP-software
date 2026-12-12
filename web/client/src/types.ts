@@ -944,6 +944,21 @@ export interface Role {
   description: string | null;
 }
 
+export type BankerPaymentDirection = "RECEIVED" | "DONE";
+
+/** Display-only row from the Banker module; not part of the ledger. */
+export interface BankerPayment {
+  id: number;
+  company_id: number;
+  direction: BankerPaymentDirection;
+  payment_date: string;
+  counterparty: string;
+  amount: number;
+  notes: string | null;
+  created_by: number | null;
+  created_at: string;
+}
+
 /** GET /api/settings: group name -> { key -> value }. */
 export type SettingsGroups = Record<string, Record<string, unknown>>;
 

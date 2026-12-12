@@ -1,5 +1,6 @@
 import {
   useEffect,
+  useMemo,
   useRef,
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
@@ -14,6 +15,8 @@ import TopBar from "./layout/TopBar";
 interface Props {
   user: User;
   page: Page;
+  /** When set, only these modules appear in the sidebar/search/shortcuts. */
+  restrictedTo?: readonly Page[];
   onNavigate: (page: Page) => void;
   onLogout: () => void;
   children: ReactNode;
@@ -27,12 +30,23 @@ interface Props {
  * Ctrl+Tab / Ctrl+Shift+Tab stepping — and each one reads the sequences stored
  * in the SHORTCUTS settings group.
  */
-export default function Layout({ user, page, onNavigate, onLogout, children }: Props) {
+export default function Layout({
+  user,
+  page,
+  restrictedTo,
+  onNavigate,
+  onLogout,
+  children,
+}: Props) {
   const [finder, setFinder] = useState("");
   const [shortcuts, setShortcuts] = useState<Record<string, string>>({});
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const finderRef = useRef<HTMLInputElement>(null);
   const mainRef = useRef<HTMLElement>(null);
+  const nav = useMemo(
+    () => (restrictedTo ? NAV.filter((entry) => restrictedTo.includes(entry.id)) : NAV),
+    [restrictedTo],
+  );
 
   // The stored shortcuts, reloaded whenever the Settings page rebinds one.
   useEffect(() => {
@@ -84,7 +98,7 @@ export default function Layout({ user, page, onNavigate, onLogout, children }: P
       }
 
       // Ctrl+1..9 and Ctrl+0 jump to the first ten modules.
-      for (const [index, entry] of NAV.slice(0, 10).entries()) {
+      for (const [index, entry] of nav.slice(0, 10).entries()) {
         const digit = index === 9 ? 0 : index + 1;
         if (matchesSequence(event, sequence(`module_jump_${digit}`, `Ctrl+${digit}`))) {
           event.preventDefault();
@@ -94,7 +108,7 @@ export default function Layout({ user, page, onNavigate, onLogout, children }: P
       }
 
       const current = Math.max(
-        NAV.findIndex((entry) => entry.id === page),
+        nav.findIndex((entry) => entry.id === page),
         0,
       );
       const walk: Array<[string, string, number]> = [
@@ -104,7 +118,8 @@ export default function Layout({ user, page, onNavigate, onLogout, children }: P
       for (const [actionId, fallback, step] of walk) {
         if (matchesSequence(event, sequence(actionId, fallback))) {
           event.preventDefault();
-          onNavigate(NAV[(current + step + NAV.length) % NAV.length]!.id);
+          const target = nav[(current + step + nav.length) % nav.length];
+          if (target) onNavigate(target.id);
           return;
         }
       }
@@ -112,7 +127,7 @@ export default function Layout({ user, page, onNavigate, onLogout, children }: P
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [shortcuts, page, onNavigate]);
+  }, [shortcuts, page, onNavigate, nav]);
 
   function go(next: Page): void {
     onNavigate(next);
@@ -121,12 +136,12 @@ export default function Layout({ user, page, onNavigate, onLogout, children }: P
 
   const needle = finder.trim().toLowerCase();
   const matches = needle
-    ? NAV.filter(
+    ? nav.filter(
         (entry) =>
           entry.label.toLowerCase().includes(needle) ||
           entry.children?.some((child) => child.label.toLowerCase().includes(needle)),
       )
-    : NAV;
+    : nav;
 
   // While searching, one flat list; otherwise the permanent sections, with the
   // empty ones dropped.
