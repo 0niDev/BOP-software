@@ -107,15 +107,16 @@ export class ItemRepository {
     const params: Array<string | number> = [companyId];
     if (opts.activeOnly !== false) sql += " AND i.is_active = 1";
     if (opts.unpricedOnly) {
-      // Missing-prices tool: raw/packing items with no cost anywhere (no master
-      // price, no purchase invoice) that are actually used — a BOM component or
-      // opening stock. Finished goods are produced, not bought, so they're out.
+      // Missing-prices tool: stock that is actually there, still worth nothing,
+      // and cannot be priced from a purchase invoice either. Same rule as the
+      // trial balance's "Unpriced items" memo, plus the invoice guard.
       sql +=
-        " AND i.item_type IN ('RAW_MATERIAL','PACKING_MATERIAL')" +
         " AND i.purchase_price = 0" +
         " AND NOT EXISTS (SELECT 1 FROM purchase_invoice_items pii WHERE pii.item_id = i.id)" +
-        " AND (EXISTS (SELECT 1 FROM bom_components bc WHERE bc.component_item_id = i.id)" +
-        "   OR EXISTS (SELECT 1 FROM stock_movements m WHERE m.item_id = i.id AND m.movement_type = 'OPENING'))";
+        " AND EXISTS (SELECT 1 FROM stock_batches sb" +
+        "              WHERE sb.item_id = i.id AND sb.is_active = 1 AND sb.quantity_in_stock > 0" +
+        "                AND sb.purchase_price = 0" +
+        "                AND (sb.raw_unit_cost + sb.packing_unit_cost) = 0)";
     }
     if (opts.itemType) {
       sql += " AND i.item_type = ?";

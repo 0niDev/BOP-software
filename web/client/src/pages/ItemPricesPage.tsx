@@ -18,10 +18,9 @@ const TYPE_LABEL: Record<string, string> = {
 };
 
 /**
- * Missing-prices tool: every active item whose purchase price is still 0, with
- * an inline cost per unit. Save writes them in one call. The list is whatever
- * is currently unpriced, so it stays useful whenever new items come in without
- * a cost.
+ * Missing-prices tool: every item holding stock that is still worth 0, with an
+ * inline cost per unit. Save writes them in one call, so the list stays useful
+ * whenever stock arrives without a cost.
  */
 export default function ItemPricesPage() {
   const [items, setItems] = useState<Item[]>([]);
@@ -118,7 +117,7 @@ export default function ItemPricesPage() {
         </button>
       </div>
       <p style={{ marginTop: 4 }}>
-        {unpriced.length} item{unpriced.length === 1 ? "" : "s"} with no purchase price. Type a
+        {unpriced.length} item{unpriced.length === 1 ? "" : "s"} holding stock with no cost. Type a
         cost per unit and save — anything left blank stays unpriced.
       </p>
       {error && <div className="error">{error}</div>}
@@ -128,7 +127,7 @@ export default function ItemPricesPage() {
         </div>
       )}
       {unpriced.length === 0 && !error ? (
-        <p>All active items have a purchase price. Nothing to do here.</p>
+        <p>No stock is waiting for a price. Nothing to do here.</p>
       ) : unpriced.length > 0 && visible.length === 0 ? (
         <p>No items match the search.</p>
       ) : (

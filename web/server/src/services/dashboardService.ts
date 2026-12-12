@@ -155,8 +155,8 @@ export class DashboardService {
 
     const monthPl = await this.db.get<{ revenue: number; expenses: number }>(
       `SELECT
-         COALESCE(SUM(CASE WHEN a.account_type = 'REVENUE' THEN jel.credit ELSE 0 END), 0) AS revenue,
-         COALESCE(SUM(CASE WHEN a.account_type = 'EXPENSE' THEN jel.debit ELSE 0 END), 0) AS expenses
+         COALESCE(SUM(CASE WHEN a.account_type = 'REVENUE' THEN jel.credit - jel.debit ELSE 0 END), 0) AS revenue,
+         COALESCE(SUM(CASE WHEN a.account_type = 'EXPENSE' THEN jel.debit - jel.credit ELSE 0 END), 0) AS expenses
        FROM journal_entries je
        JOIN journal_entry_lines jel ON jel.journal_entry_id = je.id
        JOIN accounts a ON a.id = jel.account_id
@@ -397,14 +397,8 @@ export class DashboardService {
          WHERE month_start < date('now', 'start of month')
        )
        SELECT m.month_start AS month,
-              COALESCE(SUM(CASE WHEN a.account_type = 'REVENUE' THEN jel.credit ELSE 0 END), 0) AS revenue,
-              COALESCE(SUM(
-                CASE
-                  WHEN a.account_type = 'EXPENSE' THEN jel.debit
-                  WHEN a.account_code IN ('5000','5001','5002') THEN jel.debit
-                  ELSE 0
-                END
-              ), 0) AS expenses
+              COALESCE(SUM(CASE WHEN a.account_type = 'REVENUE' THEN jel.credit - jel.debit ELSE 0 END), 0) AS revenue,
+              COALESCE(SUM(CASE WHEN a.account_type = 'EXPENSE' THEN jel.debit - jel.credit ELSE 0 END), 0) AS expenses
        FROM months m
        LEFT JOIN journal_entries je
          ON je.is_posted = 1 AND je.company_id = ?

@@ -80,8 +80,13 @@ async function main(): Promise<void> {
   const { AccountingService } = await import("../server/src/services/accountingService.js");
   const { SystemAccountCodes } = await import("../server/src/domain/enums.js");
   const db = getDb();
+  const { env } = await import("../server/src/env.js");
   console.log(
-    `Database: ${(process.env.SQLITE_CLOUD_URL ?? "local file").replace(/apikey=[^&]+/, "apikey=***")}`,
+    `Database: ${
+      env.dbEngine === "sqlitecloud"
+        ? (process.env.SQLITE_CLOUD_URL ?? "").replace(/apikey=[^&]+/, "apikey=***")
+        : `local ${env.localDbPath}`
+    }`,
   );
 
   const accounting = new AccountingService(db, COMPANY);

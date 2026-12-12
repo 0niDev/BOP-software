@@ -69,34 +69,49 @@ describe("ItemService.list unpriced", () => {
     expect(result.unitCost).toBe(42);
     expect(result.totalValue).toBe(420);
   });
-  it("lists only raw/packing items with no cost that are used (BOM or opening)", async () => {
-    const rawUsed = await items.create({ itemName: "Raw Used", itemType: "RAW_MATERIAL" });
-    const rawUnused = await items.create({ itemName: "Raw Unused", itemType: "RAW_MATERIAL" });
-    const fg = await items.create({ itemName: "FG Component", itemType: "FINISHED_GOOD" });
-    const rawOpening = await items.create({ itemName: "Raw Opening", itemType: "RAW_MATERIAL" });
+  it("lists only items holding unpriced stock that no invoice can price", async () => {
+    const rawStocked = await items.create({ itemName: "Raw Stocked", itemType: "RAW_MATERIAL" });
+    const rawNoStock = await items.create({ itemName: "Raw No Stock", itemType: "RAW_MATERIAL" });
+    const fgStocked = await items.create({ itemName: "FG Stocked", itemType: "FINISHED_GOOD" });
+    const rawPriced = await items.create({ itemName: "Raw Priced Stock", itemType: "RAW_MATERIAL" });
+    const rawOnInvoice = await items.create({ itemName: "Raw On Invoice", itemType: "RAW_MATERIAL" });
 
-    // A BOM consuming rawUsed (included) and fg (finished good, excluded).
-    const bomId = await insertRow(ctx.db, "bill_of_materials", {
+    const batch = async (itemId: number, price: number) =>
+      insertRow(ctx.db, "stock_batches", {
+        item_id: itemId,
+        warehouse_id: 1,
+        batch_number: `B-${itemId}`,
+        purchase_price: price,
+        quantity_in_stock: 5,
+        is_active: 1,
+      });
+    await batch(rawStocked.id, 0);
+    await batch(fgStocked.id, 0);
+    await batch(rawPriced.id, 25);
+    // Unpriced stock whose price is known from a purchase invoice: the app can
+    // fetch it, so it is not a "missing price".
+    await batch(rawOnInvoice.id, 0);
+    const invoiceId = await insertRow(ctx.db, "purchase_invoices", {
       company_id: 1,
-      finished_item_id: fg.id,
-      bom_name: "Test BOM",
+      warehouse_id: 1,
+      invoice_number: "PI-STOCKED",
+      supplier_id: ctx.ids.supplierId,
+      invoice_date: "2026-09-01",
+      payment_type: "CASH",
+      status: "CONFIRMED",
     });
-    await insertRow(ctx.db, "bom_components", {
-      bom_id: bomId,
-      component_item_id: rawUsed.id,
-      quantity_required: 1,
+    await insertRow(ctx.db, "purchase_invoice_items", {
+      invoice_id: invoiceId,
+      item_id: rawOnInvoice.id,
+      quantity: 5,
+      unit_cost: 42,
+      line_total: 210,
     });
-    await insertRow(ctx.db, "bom_components", {
-      bom_id: bomId,
-      component_item_id: fg.id,
-      quantity_required: 1,
-    });
-    // Opening stock makes rawOpening "used" too.
-    await items.addOpeningStock({ itemId: rawOpening.id, quantity: 10 });
 
     const listed = await items.list({ unpricedOnly: true });
     const ids = listed.map((row) => row.id).sort((a, b) => a - b);
-    expect(ids).toEqual([rawUsed.id, rawOpening.id].sort((a, b) => a - b));
+    expect(ids).toEqual([rawStocked.id, fgStocked.id].sort((a, b) => a - b));
+    expect(ids).not.toContain(rawNoStock.id);
   });
 
   it("reports the latest production/packing date that consumed the item", async () => {

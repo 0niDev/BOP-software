@@ -5,6 +5,7 @@ import { ItemService } from "../src/services/itemService.js";
 import { PartyService } from "../src/services/partyService.js";
 import { PaymentService } from "../src/services/paymentService.js";
 import { PurchaseInvoiceService } from "../src/services/purchaseInvoiceService.js";
+import { ReturnsService } from "../src/services/returnsService.js";
 import { SalesInvoiceService } from "../src/services/salesInvoiceService.js";
 import { accountId, closeDb, freshDb, type TestContext } from "./helpers/db.js";
 
@@ -16,6 +17,7 @@ let payments: PaymentService;
 let expenses: ExpenseService;
 let items: ItemService;
 let parties: PartyService;
+let returns: ReturnsService;
 
 const TODAY = new Date().toISOString().slice(0, 10);
 
@@ -28,6 +30,7 @@ beforeEach(async () => {
   expenses = new ExpenseService(ctx.db);
   items = new ItemService(ctx.db);
   parties = new PartyService(ctx.db);
+  returns = new ReturnsService(ctx.db);
 });
 afterEach(async () => {
   await closeDb(ctx.db);
@@ -99,6 +102,26 @@ describe("DashboardService", () => {
 
     expect(data.recentTransactions.length).toBeGreaterThanOrEqual(3);
     expect(data.recentTransactions.map((t) => t.type)).toContain("Sales");
+  });
+
+  it("nets returns against revenue and expenses in the P&L and the trend", async () => {
+    await sales.createSalesInvoice({
+      customerId: ctx.ids.customerId,
+      invoiceDate: TODAY,
+      paymentType: "CASH",
+      items: [{ itemId: ctx.ids.itemId, quantity: 5, unitPrice: 150 }],
+    });
+    // Dr 4100 / Cr 5000 for one unit: revenue down 150, COGS down 150.
+    await returns.createSalesReturn({
+      partyId: ctx.ids.customerId,
+      returnDate: TODAY,
+      items: [{ itemId: ctx.ids.itemId, quantity: 1, unitCost: 150 }],
+    });
+
+    const data = await dashboard.get();
+    expect(data.profitLoss).toEqual({ revenue: 600, expenses: 350, profit: 250, isProfit: true });
+    const thisMonth = data.monthlyTrend.at(-1)!;
+    expect(thisMonth).toMatchObject({ revenue: 600, expenses: 350, profit: 250 });
   });
 
   it("shows receivables for a credit sale and clears them on receipt", async () => {
