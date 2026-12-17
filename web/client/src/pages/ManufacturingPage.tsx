@@ -128,6 +128,7 @@ export default function ManufacturingPage() {
   const [productionBomName, setProductionBomName] = useState("");
   const [productionLines, setProductionLines] = useState<ComponentDraft[]>([newComponent()]);
   const [editingOrderId, setEditingOrderId] = useState<number | null>(null);
+  const [showProductionForm, setShowProductionForm] = useState(true);
   const [orderQuery, setOrderQuery] = useState("");
   const addedProduction = useRef(false);
 
@@ -142,6 +143,7 @@ export default function ManufacturingPage() {
   const [packUnit, setPackUnit] = useState<string>("UNIT");
   const [packingLines, setPackingLines] = useState<ComponentDraft[]>([newComponent()]);
   const [editingPackingOrderId, setEditingPackingOrderId] = useState<number | null>(null);
+  const [showPackingForm, setShowPackingForm] = useState(true);
   const [packingOrderQuery, setPackingOrderQuery] = useState("");
   const addedPacking = useRef(false);
 
@@ -554,6 +556,7 @@ export default function ManufacturingPage() {
   function startEditOrder(order: ProductionOrder) {
     setError(null);
     setNotice(null);
+    setShowProductionForm(true);
     setEditingOrderId(order.id);
     setProductionBomId(order.bom_id);
     setProductionQuantity(order.planned_quantity);
@@ -878,6 +881,7 @@ export default function ManufacturingPage() {
   }
 
   function startEditPackingOrder(order: PackingOrder) {
+    setShowPackingForm(true);
     setError(null);
     setNotice(null);
     setEditingPackingOrderId(order.id);
@@ -1699,8 +1703,24 @@ export default function ManufacturingPage() {
 
       {tab === "production" && (
         <>
+          {showProductionForm && (
           <form className="card" onSubmit={saveProductionOrder}>
-            <h2>{editingOrderId === null ? "New production order" : "Edit production order"}</h2>
+            <div className="row" style={{ justifyContent: "space-between", alignItems: "center" }}>
+              <h2 style={{ margin: 0 }}>
+                {editingOrderId === null ? "New production order" : "Edit production order"}
+              </h2>
+              {editingOrderId === null && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    resetProductionForm();
+                    setShowProductionForm(false);
+                  }}
+                >
+                  Close
+                </button>
+              )}
+            </div>
             <div className="row">
               <div>
                 <label>BOM</label>
@@ -1800,12 +1820,20 @@ export default function ManufacturingPage() {
               </button>
             </div>
           </form>
+          )}
 
           {/* Edit the recipe itself without leaving the order. */}
           {editingBomId !== null && bomEditorCard}
 
           <div className="card">
-            <h2>Production orders</h2>
+            <div className="row" style={{ justifyContent: "space-between", alignItems: "center" }}>
+              <h2 style={{ margin: 0 }}>Production orders</h2>
+              {!showProductionForm && (
+                <button type="button" onClick={() => setShowProductionForm(true)}>
+                  New production order
+                </button>
+              )}
+            </div>
             <div className="row" style={{ marginBottom: 12 }}>
               <FilterBox
                 value={orderQuery}
@@ -1885,8 +1913,24 @@ export default function ManufacturingPage() {
 
       {tab === "packing" && (
         <>
+          {showPackingForm && (
           <form className="card" onSubmit={savePackingOrder}>
-            <h2>{editingPackingOrderId === null ? "New packing order" : "Edit packing order"}</h2>
+            <div className="row" style={{ justifyContent: "space-between", alignItems: "center" }}>
+              <h2 style={{ margin: 0 }}>
+                {editingPackingOrderId === null ? "New packing order" : "Edit packing order"}
+              </h2>
+              {editingPackingOrderId === null && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    resetPackingForm();
+                    setShowPackingForm(false);
+                  }}
+                >
+                  Close
+                </button>
+              )}
+            </div>
             <div className="row">
               <div>
                 <label>Packing BOM</label>
@@ -2035,6 +2079,7 @@ export default function ManufacturingPage() {
               </button>
             </div>
           </form>
+          )}
 
           {packOrder && (
             <div className="card">
@@ -2149,7 +2194,14 @@ export default function ManufacturingPage() {
           {editingBomId !== null && bomEditorCard}
 
           <div className="card">
-            <h2>Packing orders</h2>
+            <div className="row" style={{ justifyContent: "space-between", alignItems: "center" }}>
+              <h2 style={{ margin: 0 }}>Packing orders</h2>
+              {!showPackingForm && (
+                <button type="button" onClick={() => setShowPackingForm(true)}>
+                  New packing order
+                </button>
+              )}
+            </div>
             <div className="row" style={{ marginBottom: 12 }}>
               <FilterBox
                 value={packingOrderQuery}
@@ -2162,8 +2214,11 @@ export default function ManufacturingPage() {
                 <tr>
                   <th>Order</th>
                   <th>Output item</th>
+                  <th>Date</th>
+                  <th>Expiry</th>
                   <th>Status</th>
-                  <th className="num">Items</th>
+                  <th className="num">Planned</th>
+                  <th className="num">Actual</th>
                   <th className="num">Cost</th>
                   <th />
                 </tr>
@@ -2175,10 +2230,11 @@ export default function ManufacturingPage() {
                     <tr key={order.id}>
                       <td>{order.order_number}</td>
                       <td>{bom ? itemName(bom.finished_item_id) : order.bom_id}</td>
+                      <td>{order.manufacturing_date}</td>
+                      <td>{order.expiry_date || ""}</td>
                       <td>{order.status}</td>
-                      <td className="num">
-                        {order.actual_quantity} / {order.planned_quantity}
-                      </td>
+                      <td className="num">{order.planned_quantity}</td>
+                      <td className="num">{order.actual_quantity}</td>
                       <td className="num">{money(order.production_cost)}</td>
                       <td>
                         <button
@@ -2216,7 +2272,7 @@ export default function ManufacturingPage() {
                 })}
                 {visiblePackingOrders.length === 0 && (
                   <tr>
-                    <td colSpan={6}>No packing orders yet.</td>
+                    <td colSpan={9}>No packing orders yet.</td>
                   </tr>
                 )}
               </tbody>
